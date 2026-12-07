@@ -32,6 +32,7 @@ All notable changes to this project will be documented in this file.
 - API v1, Socket.IO/WebSocket status handling, and v1 restore-file support
 - Python 3.9 support
 
+
 ## [1.3]
 
 ### Added
