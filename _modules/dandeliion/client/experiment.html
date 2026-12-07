@@ -1,0 +1,156 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../../../">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>dandeliion.client.experiment &mdash; DandeLiion Client 2.0.0 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../../../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../../../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../../../_static/documentation_options.js?v=51b770b3"></script>
+      <script src="../../../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../../../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../../genindex.html" />
+    <link rel="search" title="Search" href="../../../search.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../../index.html" class="icon icon-home">
+            DandeLiion Client
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul>
+<li class="toctree-l1"><a class="reference internal" href="../../../index.html">DandeLiion Client documentation</a></li>
+</ul>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../../stubs/dandeliion.client.Simulator.html">dandeliion.client.Simulator</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../stubs/dandeliion.client.Solution.html">dandeliion.client.Solution</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../stubs/dandeliion.client.TokenValidation.html">dandeliion.client.TokenValidation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../stubs/dandeliion.client.DandeliionAPIException.html">dandeliion.client.DandeliionAPIException</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../stubs/dandeliion.client.DandeliionInterfaceException.html">dandeliion.client.DandeliionInterfaceException</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../stubs/dandeliion.client.DandeliionTimeoutError.html">dandeliion.client.DandeliionTimeoutError</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../stubs/dandeliion.client.DandeliionTokenValidationError.html">dandeliion.client.DandeliionTokenValidationError</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../stubs/dandeliion.client.solve.html">dandeliion.client.solve</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../stubs/dandeliion.client.experiment.Experiment.html">dandeliion.client.experiment.Experiment</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../../index.html">DandeLiion Client</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="../../index.html">Module code</a></li>
+          <li class="breadcrumb-item"><a href="../client.html">dandeliion.client</a></li>
+      <li class="breadcrumb-item active">dandeliion.client.experiment</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <h1>Source code for dandeliion.client.experiment</h1><div class="highlight"><pre>
+<span></span><span class="sd">"""Fallback experiment container used when optional PyBaMM is unavailable."""</span>
+
+<span class="c1"># SPDX-License-Identifier: BSD-3-Clause</span>
+
+
+<div class="viewcode-block" id="Experiment">
+<a class="viewcode-back" href="../../../stubs/dandeliion.client.experiment.Experiment.html#dandeliion.client.experiment.Experiment">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">Experiment</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Store experimental conditions without validating them through PyBaMM.</span>
+
+<span class="sd">    This class is exported as :class:`dandeliion.client.Experiment` only when</span>
+<span class="sd">    ``pybamm.Experiment`` is unavailable. Each operating step should be a</span>
+<span class="sd">    string; install the optional PyBaMM dependency for richer validation.</span>
+<span class="sd">    """</span>
+
+<div class="viewcode-block" id="Experiment.__init__">
+<a class="viewcode-back" href="../../../stubs/dandeliion.client.experiment.Experiment.html#dandeliion.client.experiment.Experiment.__init__">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span>
+        <span class="n">operating_conditions</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span> <span class="o">|</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]],</span>
+        <span class="n">period</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">temperature</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">termination</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="p">):</span>
+<span class="w">        </span><span class="sd">"""Initialize an experiment when optional PyBaMM is unavailable.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            operating_conditions: Ordered operating steps. Tuples group steps</span>
+<span class="sd">                into a cycle.</span>
+<span class="sd">            period: Default output sampling period, such as ``"1 second"``.</span>
+<span class="sd">            temperature: Optional experiment temperature in Kelvin or as a</span>
+<span class="sd">                supported descriptive string.</span>
+<span class="sd">            termination: Optional global termination condition or conditions.</span>
+
+<span class="sd">        """</span>
+        <span class="c1"># Save arguments</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">args</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">operating_conditions</span><span class="p">,</span>
+            <span class="n">period</span><span class="p">,</span>
+            <span class="n">temperature</span><span class="p">,</span>
+            <span class="n">termination</span><span class="p">,</span>
+        <span class="p">)</span></div>
+</div>
+
+</pre></div>
+
+           </div>
+          </div>
+          <footer>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2024-2026, DandeLiion Technologies Limited.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

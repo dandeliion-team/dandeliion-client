@@ -1,0 +1,252 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>dandeliion.client.Simulator &mdash; DandeLiion Client 2.0.0 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=51b770b3"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="dandeliion.client.Solution" href="dandeliion.client.Solution.html" />
+    <link rel="prev" title="DandeLiion Client documentation" href="../index.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            DandeLiion Client
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul>
+<li class="toctree-l1"><a class="reference internal" href="../index.html">DandeLiion Client documentation</a></li>
+</ul>
+<ul class="current">
+<li class="toctree-l1 current"><a class="current reference internal" href="#">dandeliion.client.Simulator</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#dandeliion.client.Simulator"><code class="docutils literal notranslate"><span class="pre">Simulator</span></code></a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#dandeliion.client.Simulator.__init__"><code class="docutils literal notranslate"><span class="pre">Simulator.__init__()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#dandeliion.client.Simulator.submit"><code class="docutils literal notranslate"><span class="pre">Simulator.submit()</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#dandeliion.client.Simulator.restore"><code class="docutils literal notranslate"><span class="pre">Simulator.restore()</span></code></a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="dandeliion.client.Solution.html">dandeliion.client.Solution</a></li>
+<li class="toctree-l1"><a class="reference internal" href="dandeliion.client.TokenValidation.html">dandeliion.client.TokenValidation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="dandeliion.client.DandeliionAPIException.html">dandeliion.client.DandeliionAPIException</a></li>
+<li class="toctree-l1"><a class="reference internal" href="dandeliion.client.DandeliionInterfaceException.html">dandeliion.client.DandeliionInterfaceException</a></li>
+<li class="toctree-l1"><a class="reference internal" href="dandeliion.client.DandeliionTimeoutError.html">dandeliion.client.DandeliionTimeoutError</a></li>
+<li class="toctree-l1"><a class="reference internal" href="dandeliion.client.DandeliionTokenValidationError.html">dandeliion.client.DandeliionTokenValidationError</a></li>
+<li class="toctree-l1"><a class="reference internal" href="dandeliion.client.solve.html">dandeliion.client.solve</a></li>
+<li class="toctree-l1"><a class="reference internal" href="dandeliion.client.experiment.Experiment.html">dandeliion.client.experiment.Experiment</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">DandeLiion Client</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">dandeliion.client.Simulator</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="../_sources/stubs/dandeliion.client.Simulator.rst.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="dandeliion-client-simulator">
+<h1>dandeliion.client.Simulator<a class="headerlink" href="#dandeliion-client-simulator" title="Link to this heading"></a></h1>
+<dl class="py class">
+<dt class="sig sig-object py" id="dandeliion.client.Simulator">
+<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">dandeliion.client.</span></span><span class="sig-name descname"><span class="pre">Simulator</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">api_url</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">api_key</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, <em class="sig-param"><span class="n"><span class="pre">request_timeout</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">float</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">float</span><span class="p"><span class="pre">]</span></span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">(3.05,</span> <span class="pre">30.0)</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">result_timeout</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">float</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">float</span><span class="p"><span class="pre">]</span></span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">(3.05,</span> <span class="pre">300.0)</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">poll_interval</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">float</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">1.0</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">max_poll_interval</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">float</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">10.0</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">max_attempts</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">3</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">_session</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Session</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/dandeliion/client/simulator.html#Simulator"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#dandeliion.client.Simulator" title="Link to this definition"></a></dt>
+<dd><p>Submit simulations and retrieve their state and results through API v2.</p>
+<p>Constructing a simulator creates one reusable HTTP session. Pass both
+<code class="docutils literal notranslate"><span class="pre">api_url</span></code> and <code class="docutils literal notranslate"><span class="pre">api_key</span></code> for online use, or pass <code class="docutils literal notranslate"><span class="pre">None</span></code> for both when
+the instance is used only by an offline restored <a class="reference internal" href="dandeliion.client.Solution.html#dandeliion.client.Solution" title="dandeliion.client.Solution"><code class="xref py py-class docutils literal notranslate"><span class="pre">Solution</span></code></a>.</p>
+<dl class="py method">
+<dt class="sig sig-object py" id="dandeliion.client.Simulator.__init__">
+<span class="sig-name descname"><span class="pre">__init__</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">api_url</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">api_key</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em>, <em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, <em class="sig-param"><span class="n"><span class="pre">request_timeout</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">float</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">float</span><span class="p"><span class="pre">]</span></span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">(3.05,</span> <span class="pre">30.0)</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">result_timeout</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">float</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">float</span><span class="p"><span class="pre">]</span></span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">(3.05,</span> <span class="pre">300.0)</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">poll_interval</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">float</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">1.0</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">max_poll_interval</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">float</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">10.0</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">max_attempts</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">3</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">_session</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Session</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/dandeliion/client/simulator.html#Simulator.__init__"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#dandeliion.client.Simulator.__init__" title="Link to this definition"></a></dt>
+<dd><p>Initialize an API v2 simulator.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>api_url</strong> – DandeLiion service root, <code class="docutils literal notranslate"><span class="pre">/api/v2</span></code> URL, or exact
+<code class="docutils literal notranslate"><span class="pre">/api/v2/runs</span></code> collection URL. HTTPS is required except for
+local development. Pass <code class="docutils literal notranslate"><span class="pre">None</span></code> together with <code class="docutils literal notranslate"><span class="pre">api_key</span></code> to
+create an offline simulator for restore operations.</p></li>
+<li><p><strong>api_key</strong> – API token containing exactly 64 lowercase hexadecimal
+characters. Pass <code class="docutils literal notranslate"><span class="pre">None</span></code> together with <code class="docutils literal notranslate"><span class="pre">api_url</span></code> for
+offline restore operations.</p></li>
+<li><p><strong>request_timeout</strong> – <code class="docutils literal notranslate"><span class="pre">(connect,</span> <span class="pre">read)</span></code> timeout in seconds for normal
+API requests.</p></li>
+<li><p><strong>result_timeout</strong> – <code class="docutils literal notranslate"><span class="pre">(connect,</span> <span class="pre">read)</span></code> timeout in seconds for streamed
+result requests.</p></li>
+<li><p><strong>poll_interval</strong> – Initial number of seconds between status polls.</p></li>
+<li><p><strong>max_poll_interval</strong> – Maximum number of seconds between unchanged
+status polls.</p></li>
+<li><p><strong>max_attempts</strong> – Total attempts for retryable requests, including the
+first attempt.</p></li>
+<li><p><strong>_session</strong> – Internal test hook for supplying a requests-compatible
+session. Application code should leave this unset.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Raises<span class="colon">:</span></dt>
+<dd class="field-even"><p><a class="reference internal" href="dandeliion.client.DandeliionInterfaceException.html#dandeliion.client.DandeliionInterfaceException" title="dandeliion.client.DandeliionInterfaceException"><strong>DandeliionInterfaceException</strong></a> – If credentials, URLs, timeouts,
+    polling intervals, or retry settings are invalid.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<p class="rubric">Methods</p>
+<table class="autosummary longtable docutils align-default">
+<tbody>
+<tr class="row-odd"><td><p><a class="reference internal" href="#dandeliion.client.Simulator.__init__" title="dandeliion.client.Simulator.__init__"><code class="xref py py-obj docutils literal notranslate"><span class="pre">__init__</span></code></a>(api_url, api_key, *[, ...])</p></td>
+<td><p>Initialize an API v2 simulator.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="#dandeliion.client.Simulator.restore" title="dandeliion.client.Simulator.restore"><code class="xref py py-obj docutils literal notranslate"><span class="pre">restore</span></code></a>(filepath[, api_key, api_url])</p></td>
+<td><p>Restore a v2 solution bundle, optionally reconnecting it to API v2.</p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference internal" href="#dandeliion.client.Simulator.submit" title="dandeliion.client.Simulator.submit"><code class="xref py py-obj docutils literal notranslate"><span class="pre">submit</span></code></a>(parameters[, is_blocking, ...])</p></td>
+<td><p>Submit a BPX simulation to API v2.</p></td>
+</tr>
+</tbody>
+</table>
+<dl class="py method">
+<dt class="sig sig-object py" id="dandeliion.client.Simulator.submit">
+<span class="sig-name descname"><span class="pre">submit</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">parameters</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">dict</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">is_blocking</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">True</span></span></em>, <em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, <em class="sig-param"><span class="n"><span class="pre">idempotency_key</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><a class="reference internal" href="dandeliion.client.Solution.html#dandeliion.client.Solution" title="dandeliion.client.solution.Solution"><span class="pre">Solution</span></a></span></span><a class="reference internal" href="../_modules/dandeliion/client/simulator.html#Simulator.submit"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#dandeliion.client.Simulator.submit" title="Link to this definition"></a></dt>
+<dd><p>Submit a BPX simulation to API v2.</p>
+<p>The request body and idempotency key are serialized once and reused
+unchanged for every automatic retry. When <code class="docutils literal notranslate"><span class="pre">is_blocking</span></code> is true,
+this method waits until the run reaches any terminal state before
+returning.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>parameters</strong> – Validated BPX-compatible simulation parameters as a
+strict JSON-compatible dictionary.</p></li>
+<li><p><strong>is_blocking</strong> – Whether to wait for the run to become terminal.
+Defaults to <code class="docutils literal notranslate"><span class="pre">True</span></code>.</p></li>
+<li><p><strong>idempotency_key</strong> – Optional stable key for replaying the same logical
+submission. It must contain 8–128 supported ASCII characters.
+A UUID is generated when omitted.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>A solution linked to the accepted API run.</p>
+</dd>
+<dt class="field-odd">Raises<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><a class="reference internal" href="dandeliion.client.DandeliionInterfaceException.html#dandeliion.client.DandeliionInterfaceException" title="dandeliion.client.DandeliionInterfaceException"><strong>DandeliionInterfaceException</strong></a> – If the parameters or idempotency key
+    are invalid.</p></li>
+<li><p><a class="reference internal" href="dandeliion.client.DandeliionTokenValidationError.html#dandeliion.client.DandeliionTokenValidationError" title="dandeliion.client.DandeliionTokenValidationError"><strong>DandeliionTokenValidationError</strong></a> – If the API rejects the token.</p></li>
+<li><p><a class="reference internal" href="dandeliion.client.DandeliionAPIException.html#dandeliion.client.DandeliionAPIException" title="dandeliion.client.DandeliionAPIException"><strong>DandeliionAPIException</strong></a> – If submission or response validation fails.</p></li>
+</ul>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="dandeliion.client.Simulator.restore">
+<span class="property"><span class="k"><span class="pre">classmethod</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">restore</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">filepath</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">Path</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">api_key</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">api_url</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><a class="reference internal" href="dandeliion.client.Solution.html#dandeliion.client.Solution" title="dandeliion.client.solution.Solution"><span class="pre">Solution</span></a></span></span><a class="reference internal" href="../_modules/dandeliion/client/simulator.html#Simulator.restore"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#dandeliion.client.Simulator.restore" title="Link to this definition"></a></dt>
+<dd><p>Restore a v2 solution bundle, optionally reconnecting it to API v2.</p>
+<p>Completed bundles containing a result work offline. An incomplete
+bundle may be reconnected only when both <code class="docutils literal notranslate"><span class="pre">api_url</span></code> and <code class="docutils literal notranslate"><span class="pre">api_key</span></code>
+are supplied explicitly; persisted data never selects the destination
+to which a credential is sent.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>filepath</strong> – Path to a client 2.0 solution bundle.</p></li>
+<li><p><strong>api_key</strong> – API token used to reconnect an incomplete bundle. Must be
+supplied together with <code class="docutils literal notranslate"><span class="pre">api_url</span></code>.</p></li>
+<li><p><strong>api_url</strong> – DandeLiion API v2 service or run-collection URL used to
+reconnect an incomplete bundle. Must be supplied together with
+<code class="docutils literal notranslate"><span class="pre">api_key</span></code>.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>A lazily loaded solution backed by the local result or reconnected
+API run.</p>
+</dd>
+<dt class="field-odd">Raises<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><a class="reference internal" href="dandeliion.client.DandeliionInterfaceException.html#dandeliion.client.DandeliionInterfaceException" title="dandeliion.client.DandeliionInterfaceException"><strong>DandeliionInterfaceException</strong></a> – If the path, bundle version, or
+    reconnection arguments are invalid.</p></li>
+<li><p><a class="reference internal" href="dandeliion.client.DandeliionAPIException.html#dandeliion.client.DandeliionAPIException" title="dandeliion.client.DandeliionAPIException"><strong>DandeliionAPIException</strong></a> – If bundle metadata or result data is
+    malformed, inconsistent, or cannot be reconnected.</p></li>
+</ul>
+</dd>
+</dl>
+</dd></dl>
+
+</dd></dl>
+
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="../index.html" class="btn btn-neutral float-left" title="DandeLiion Client documentation" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="dandeliion.client.Solution.html" class="btn btn-neutral float-right" title="dandeliion.client.Solution" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2024-2026, DandeLiion Technologies Limited.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

@@ -1,0 +1,6 @@
+﻿dandeliion.client.DandeliionTokenValidationError
+================================================
+
+.. currentmodule:: dandeliion.client
+
+.. autoexception:: DandeliionTokenValidationError

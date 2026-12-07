@@ -1,0 +1,6 @@
+﻿dandeliion.client.DandeliionTimeoutError
+========================================
+
+.. currentmodule:: dandeliion.client
+
+.. autoexception:: DandeliionTimeoutError

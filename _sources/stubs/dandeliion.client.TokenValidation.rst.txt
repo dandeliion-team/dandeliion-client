@@ -1,0 +1,33 @@
+﻿dandeliion.client.TokenValidation
+=================================
+
+.. currentmodule:: dandeliion.client
+
+.. autoclass:: TokenValidation
+
+   
+   .. automethod:: __init__
+
+   
+   .. rubric:: Methods
+
+   .. autosummary::
+   
+      ~TokenValidation.__init__
+      ~TokenValidation.from_dict
+   
+   
+
+   
+   
+   .. rubric:: Attributes
+
+   .. autosummary::
+   
+      ~TokenValidation.valid
+      ~TokenValidation.status
+      ~TokenValidation.expires_at
+      ~TokenValidation.uses_remaining
+      ~TokenValidation.error
+   
+   

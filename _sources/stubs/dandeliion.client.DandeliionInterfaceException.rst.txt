@@ -1,0 +1,6 @@
+﻿dandeliion.client.DandeliionInterfaceException
+==============================================
+
+.. currentmodule:: dandeliion.client
+
+.. autoexception:: DandeliionInterfaceException
