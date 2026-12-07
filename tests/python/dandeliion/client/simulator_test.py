@@ -225,6 +225,9 @@ def test_submit_uses_flat_v2_contract_and_supplied_idempotency_key():
     assert kwargs["allow_redirects"] is False
     assert json.loads(kwargs["data"]) == parameters
 
+    # check that join was not called here
+    mock_join.assert_not_called()
+
 
 def test_submit_generates_uuid_and_rejects_bad_input():
     """Generate a submission key and reject unsafe bodies or caller keys."""
