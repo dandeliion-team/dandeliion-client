@@ -1633,3 +1633,110 @@ def test_lost_blocking_submission_can_be_reattached(monkeypatch):
     assert solution.status == "succeeded"
     # One submission only: recovering the run did not resubmit or consume another use.
     assert [call[0] for call in session.calls].count("POST") == 1
+
+
+def test_restored_complete_bundle_is_copied_even_when_online(tmp_path):
+    """Re-save a restored complete bundle locally instead of downloading it again."""
+    result = b'{"Solution":{"Time [s]":[0],"Voltage [V]":[4.2]}}'
+    session = FakeSession(
+        FakeResponse(status_code=202, json_data=run_payload("succeeded", result_size=len(result))),
+        FakeResponse(
+            status_code=200,
+            json_data={"offset": 0, "next_offset": 0, "eof": True, "text": ""},
+        ),
+        FakeResponse(
+            status_code=200,
+            body=result,
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(len(result)),
+            },
+        ),
+    )
+    source = tmp_path / "source.json"
+    Simulator(API_ROOT, TOKEN, _session=session).submit({}, is_blocking=False).dump(source)
+
+    # Restoring with credentials makes the solution online, which used to force a
+    # fresh download. An empty fake session fails on any request at all.
+    restored = Simulator.restore(source, api_key=TOKEN, api_url=API_ROOT)
+    offline_probe = FakeSession()
+    restored._sim._session = offline_probe
+    copy = tmp_path / "copy.json"
+
+    restored.dump(copy)
+
+    assert copy.read_bytes() == source.read_bytes()
+    assert not offline_probe.calls
+
+
+def error_detail_repr(*details):
+    """Build the message API 2.0.x sends for validation failures: a repr of DRF details."""
+    return "[" + ", ".join(f"ErrorDetail(string={text!r}, code={code!r})" for text, code in details) + "]"
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "text"),
+    [
+        # The shape API 2.0.x really sends for a rejected submission body.
+        (
+            {
+                "code": ["invalid_parameters"],
+                "message": error_detail_repr(
+                    ("Parameterisation.User-defined must be a JSON object.", "invalid_parameters")
+                ),
+            },
+            "invalid_parameters",
+            "Parameterisation.User-defined must be a JSON object.",
+        ),
+        # Python switches the repr to double quotes when the text has an apostrophe...
+        (
+            {"code": ["invalid"], "message": error_detail_repr(("The token's value is wrong.", "invalid"))},
+            "invalid",
+            "The token's value is wrong.",
+        ),
+        # ...and escapes when it has both kinds of quote, or a backslash.
+        (
+            {"code": ["invalid"], "message": error_detail_repr(('It\'s a "quoted" \\ value.', "invalid"))},
+            "invalid",
+            'It\'s a "quoted" \\ value.',
+        ),
+        # Several details are joined in order; the first code is kept.
+        (
+            {"code": ["first", "second"], "message": error_detail_repr(("One.", "first"), ("Two.", "second"))},
+            "first",
+            "One.; Two.",
+        ),
+        # A well-formed envelope passes through untouched.
+        (
+            {"code": "idempotency_conflict", "message": "Key already used."},
+            "idempotency_conflict",
+            "Key already used.",
+        ),
+        # Unusable code values still fall back to the generic code.
+        ({"code": [], "message": "plain"}, "request_failed", "plain"),
+        ({"code": [5], "message": "plain"}, "request_failed", "plain"),
+        ({"code": [""], "message": "plain"}, "request_failed", "plain"),
+    ],
+)
+def test_validation_error_envelopes_are_made_readable(error, code, text):
+    """Recover the code and text from the API's list-and-repr validation error body."""
+    response = FakeResponse(status_code=400, json_data={"error": {**error, "request_id": "request-400"}})
+    with pytest.raises(DandeliionAPIException) as raised:
+        Simulator(API_ROOT, TOKEN, _session=FakeSession(response))._request("GET", RUNS_URL, expected_status={200})
+    assert raised.value.code == code
+    assert str(raised.value) == f"DandeLiion API request failed (400, {code}): {text}"
+    assert raised.value.request_id == "request-400"
+
+
+def test_restore_names_unsupported_bundle_versions(tmp_path):
+    """Tell a client bundle of another version apart from a legacy v1 restore file."""
+    newer = tmp_path / "version-3.json"
+    newer.write_text(json.dumps({"format": "dandeliion-client-solution", "format_version": 3}))
+    with pytest.raises(DandeliionInterfaceException, match="bundle version 3"):
+        Simulator.restore(newer)
+
+    # A file without the client bundle marker is still reported as a v1 restore file.
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(json.dumps({"format_version": 2, "Run": {"id": "old"}}))
+    with pytest.raises(DandeliionInterfaceException, match="Unsupported v1"):
+        Simulator.restore(legacy)

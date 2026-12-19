@@ -334,3 +334,34 @@ def test_repr_shows_cached_state_without_requests():
     assert repr(Solution(simulator, run("running"))) == f"Solution(run_id='{RUN_ID}', status='running')"
     # A repr must never trigger a status refresh or a result download.
     assert not simulator.method_calls
+
+
+def test_membership_checks_the_catalog_without_fetching():
+    """Answer `in` from run metadata instead of downloading the field."""
+    simulator = simulator_with_fields()
+    solution = Solution(simulator, run(), time_column="Time [s]")
+    assert "Voltage [V]" in solution
+    assert "Unknown" not in solution
+    # Mapping's default would have fetched "Voltage [V]" and the time axis here.
+    simulator._fetch_fields.assert_not_called()
+
+    # A run without a result still raises, as len() and iteration do.
+    simulator._get_status.return_value = "queued"
+    with pytest.raises(DandeliionAPIException, match="Solution not ready"):
+        _ = "Voltage [V]" in Solution(simulator, run("queued"))
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled", "timed_out"])
+def test_finished_runs_without_a_result_say_so(status):
+    """Name the final state of a finished run instead of calling it not ready."""
+    with pytest.raises(DandeliionAPIException, match=f"ended as '{status}'") as raised:
+        _ = Solution(simulator_with_fields(), run(status))["Voltage [V]"]
+    assert raised.value.code == "result_not_available"
+
+    # The run's own error message still takes precedence when the API supplies one.
+    with_error = run(status)
+    with_error["error_code"] = "solver_failed"
+    with_error["error_message"] = "The solver failed."
+    with pytest.raises(DandeliionAPIException, match="The solver failed") as raised:
+        _ = Solution(simulator_with_fields(), with_error)["Voltage [V]"]
+    assert raised.value.code == "solver_failed"

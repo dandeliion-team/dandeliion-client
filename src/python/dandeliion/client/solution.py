@@ -201,8 +201,14 @@ class Solution(Mapping[str, np.ndarray]):
         """Return result field names after confirming the run succeeded."""
         if self._run["status"] not in _TERMINAL_STATUSES:
             self._sim._get_status(self)
-        if self._run["status"] != "succeeded":
-            message = self._run.get("error_message") or "Solution not ready."
+        status = self._run["status"]
+        if status != "succeeded":
+            # A finished run without a result will never become ready, so name its
+            # final state instead of suggesting that the caller should wait.
+            fallback = "Solution not ready."
+            if status in _TERMINAL_STATUSES:
+                fallback = f"Run ended as '{status}' and has no result."
+            message = self._run.get("error_message") or fallback
             raise self._error(message, code=self._run.get("error_code") or "result_not_available")
         fields = self._run["artifacts"]["solution_fields"]
         if not isinstance(fields, list):
@@ -284,6 +290,12 @@ class Solution(Mapping[str, np.ndarray]):
                 return InterpolatedArray(t=time_values, y=values)
             return np.array(values, copy=True)
         return np.array(self._fields[key], copy=True)
+
+    def __contains__(self, key: object) -> bool:
+        """Return whether a field is advertised, without fetching its data."""
+        # Mapping's default implementation calls __getitem__, which downloaded the
+        # field (and the time axis) just to answer a yes/no question.
+        return key in self._available_fields()
 
     def __repr__(self) -> str:
         """Return the run ID and last-seen state without contacting the API."""
@@ -379,6 +391,9 @@ class Solution(Mapping[str, np.ndarray]):
 
     def dump(self, filepath: str | Path) -> None:
         """Atomically write a versioned, restorable solution bundle.
+
+        A solution restored from a bundle that already holds its complete
+        result is saved by copying that bundle, without contacting the API.
 
         Args:
             filepath: Destination file. Its parent directory must already

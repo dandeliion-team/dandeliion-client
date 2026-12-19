@@ -40,6 +40,8 @@ __all__ = [
     "DandeliionPartialResultWarning",
     "DandeliionTimeoutError",
     "DandeliionTokenValidationError",
+    # Documented as dandeliion.client.Experiment, so it belongs to the public names.
+    "Experiment",
     "Simulator",
     "Solution",
     "TokenStatus",
@@ -48,6 +50,18 @@ __all__ = [
 ]
 
 __version__ = importlib.metadata.version("dandeliion-client")
+
+
+def _json_numbers(values) -> list:
+    """Return one time-series column as a list of native Python numbers."""
+    # ndarray.tolist() converts NumPy scalars to Python ones. The previous list()
+    # kept them, and the json module cannot serialise NumPy integers, so an integer
+    # drive cycle was rejected as "not strict JSON".
+    if isinstance(values, np.ndarray):
+        return values.tolist()
+    # Other sequences are copied element by element, so an already valid submission
+    # keeps its exact JSON text and therefore its idempotency hash.
+    return [value.item() if isinstance(value, np.generic) else value for value in values]
 
 
 def _convert_experiment(experiment: Experiment, time_series: dict | None = None) -> tuple[dict, dict | None]:
@@ -91,7 +105,8 @@ def _convert_experiment(experiment: Experiment, time_series: dict | None = None)
                 else:
                     raise TypeError(f"{type(step)} only supported as drive cycle at the moment.")
             else:
-                raise TypeError(f"Unsupported type found in Experiment: {type(cond)}")
+                # Report the offending step, not the tuple or list that contains it.
+                raise TypeError(f"Unsupported type found in Experiment: {type(step)}")
 
     return {
         "Instructions": steps,
@@ -163,9 +178,9 @@ def solve(
         )
         params["Parameterisation"]["User-defined"]["DandeLiion: Experiment"] = experiment_
         if time_series is not None:
-            # convert time_series values to list in preparation for serialising them
+            # convert time_series values to lists of native numbers in preparation for serialising them
             for key in time_series:
-                time_series[key] = list(time_series[key])
+                time_series[key] = _json_numbers(time_series[key])
             params["Parameterisation"]["User-defined"]["DandeLiion: Time series input"] = time_series
 
     return simulator.submit(

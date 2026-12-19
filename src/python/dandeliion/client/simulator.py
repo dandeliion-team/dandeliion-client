@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import ast
 import functools
 import json
 import logging
@@ -96,6 +97,36 @@ def _accepted_run_id(payload: Any) -> str | None:
         return str(uuid.UUID(payload.get("id")))
     except (ValueError, AttributeError, TypeError):
         return None
+
+
+# Matches one Django REST Framework ErrorDetail inside a Python repr and captures its
+# text as a quoted string literal. API 2.0.x sends such a repr as the message of a
+# validation failure, and the code as a one-element list, instead of plain strings.
+_ERROR_DETAIL_RE = re.compile(r"""ErrorDetail\(string=('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"), code=""")
+
+
+def _error_code(value: Any) -> str:
+    """Return a usable error code from an API error object."""
+    if isinstance(value, str):
+        return value
+    # Keep the real code from a validation failure's list rather than discarding it.
+    if isinstance(value, list) and value and isinstance(value[0], str) and value[0]:
+        return value[0]
+    return "request_failed"
+
+
+def _error_message(value: str) -> str:
+    """Return readable text from an API error message."""
+    details = []
+    for literal in _ERROR_DETAIL_RE.findall(value):
+        try:
+            # literal_eval only undoes the quoting and escaping of that one string
+            # literal; the pattern above admits nothing else.
+            details.append(str(ast.literal_eval(literal)))
+        except (ValueError, SyntaxError):
+            return value
+    # A message that is not such a repr is passed through untouched.
+    return "; ".join(details) if details else value
 
 
 def _require_mapping(value: Any, label: str) -> Mapping[str, Any]:
@@ -578,9 +609,11 @@ class Simulator:
             }
         error = payload.get("error")
         if isinstance(error, Mapping):
-            code = error.get("code") if isinstance(error.get("code"), str) else "request_failed"
+            # Validation failures arrive with a list code and a repr message; without
+            # these helpers the user saw "request_failed: [ErrorDetail(string=...)]".
+            code = _error_code(error.get("code"))
             message = (
-                error.get("message")
+                _error_message(error["message"])
                 if isinstance(error.get("message"), str)
                 else response.reason or "The request failed."
             )
@@ -1171,7 +1204,11 @@ class Simulator:
         if not target.parent.exists():
             raise DandeliionInterfaceException("The destination directory does not exist.")
 
-        if not self._online and solution._bundle_path is not None and solution._local_result:
+        # A restored bundle that holds a complete result is self-contained, so
+        # re-saving it is a local copy whether or not the simulator is online.
+        # Downloading it again (as an online simulator used to) fails once the API
+        # has expired the artifact, although nothing is missing locally.
+        if solution._bundle_path is not None and solution._local_result:
             self._copy_bundle(solution._bundle_path, target)
             return
 
@@ -1347,9 +1384,16 @@ class Simulator:
             raise DandeliionInterfaceException(f"Restore file does not exist: {path}")
         bundle_format = _bundle_item(path, "format")
         bundle_version = _bundle_item(path, "format_version")
-        if bundle_format != BUNDLE_FORMAT or bundle_version != BUNDLE_VERSION:
+        if bundle_format != BUNDLE_FORMAT:
             raise DandeliionInterfaceException(
-                "Unsupported v1 restore format. DandeLiion client 2.0 restores only v2 bundles."
+                "Unsupported v1 restore format. DandeLiion client 2.x restores only v2 bundles."
+            )
+        if bundle_version != BUNDLE_VERSION:
+            # This is a client bundle, just not one this release understands. Calling
+            # it a v1 file would send the user looking for the wrong problem.
+            raise DandeliionInterfaceException(
+                f"Unsupported solution bundle version {bundle_version!r}. "
+                f"This client restores only version {BUNDLE_VERSION} bundles."
             )
         run_payload = _bundle_item(path, "run")
         client_payload = _require_mapping(_bundle_item(path, "client"), "bundle client metadata")
