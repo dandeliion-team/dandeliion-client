@@ -393,14 +393,15 @@ def test_status_polling_and_join_backoff(monkeypatch):
     assert sleeps == [1.0, 1.5, 1.0]
 
 
-def test_join_timeout_and_offline_join(monkeypatch):
-    """Raise the typed timeout once a caller's overall join limit expires."""
+def test_join_timeout_before_first_poll(poll_clock):
+    """Stop before the first request if the initial delay consumes the wait."""
     session = FakeSession(FakeResponse(status_code=202, json_data=run_payload("queued")))
     solution = Simulator(API_ROOT, TOKEN, _session=session).submit({}, is_blocking=False)
-    times = iter([0.0, 2.0])
-    monkeypatch.setattr("dandeliion.client.simulator.time.monotonic", lambda: next(times))
-    with pytest.raises(DandeliionTimeoutError):
-        solution.join(timeout=1)
+    with pytest.raises(DandeliionTimeoutError) as raised:
+        solution.join(timeout=0.25)
+    assert raised.value.__context__ is None
+    assert poll_clock.now == 0.25
+    assert len(session.calls) == 1
 
 
 def test_incremental_logs_are_appended_without_duplicates():
@@ -1221,7 +1222,29 @@ def unavailable():
     )
 
 
-def test_join_keeps_polling_through_a_short_outage(monkeypatch, caplog):
+@pytest.fixture
+def poll_clock(monkeypatch):
+    """Advance a monotonic clock by the actual delays requested by the client."""
+
+    class Clock:
+        now = 0.0
+
+        def __init__(self):
+            self.sleeps = []
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, delay):
+            self.sleeps.append(delay)
+            self.now += delay
+
+    clock = Clock()
+    monkeypatch.setattr("dandeliion.client.simulator.time", clock)
+    return clock
+
+
+def test_join_keeps_polling_through_a_short_outage(poll_clock, caplog):
     """Ride out failed status polls and finish the wait once the API returns."""
     session = FakeSession(
         FakeResponse(status_code=202, json_data=run_payload("queued")),
@@ -1237,19 +1260,13 @@ def test_join_keeps_polling_through_a_short_outage(monkeypatch, caplog):
         FakeResponse(status_code=200, json_data=run_payload("succeeded")),
     )
     solution = Simulator(API_ROOT, TOKEN, _session=session).submit({}, is_blocking=False)
-    sleeps = []
-    monkeypatch.setattr("dandeliion.client.simulator.time.sleep", sleeps.append)
-    # The clock is read once per failed poll: 12 seconds apart, well inside the tolerance.
-    clock = iter([100.0, 112.0])
-    monkeypatch.setattr("dandeliion.client.simulator.time.monotonic", lambda: next(clock))
-
     with caplog.at_level(logging.WARNING, logger="dandeliion.client.simulator"):
         solution.join()
 
     assert solution.status == "succeeded"
     # 1.0 is the first poll delay, 0.5 and 1.0 are the per-request retry backoffs,
     # and each failed poll backs the wait off to max_poll_interval (10.0).
-    assert sleeps == [1.0, 0.5, 1.0, 10.0, 0.5, 1.0, 10.0]
+    assert poll_clock.sleeps == [1.0, 0.5, 1.0, 10.0, 0.5, 1.0, 10.0]
     # One warning per outage, naming the run but never the token.
     outage_warnings = [record.getMessage() for record in caplog.records if "is failing" in record.getMessage()]
     assert len(outage_warnings) == 1
@@ -1257,18 +1274,14 @@ def test_join_keeps_polling_through_a_short_outage(monkeypatch, caplog):
     assert TOKEN not in caplog.text
 
 
-def test_join_gives_up_once_the_outage_outlasts_the_tolerance(monkeypatch):
+def test_join_gives_up_once_the_outage_outlasts_the_tolerance(poll_clock):
     """Raise the last poll error, naming the run, when the API stays unreachable."""
     session = FakeSession(
         FakeResponse(status_code=202, json_data=run_payload("queued")),
         *[requests.ConnectionError("down")] * 6,
     )
-    simulator = Simulator(API_ROOT, TOKEN, poll_outage_tolerance=30, _session=session)
+    simulator = Simulator(API_ROOT, TOKEN, poll_outage_tolerance=14, _session=session)
     solution = simulator.submit({}, is_blocking=False, idempotency_key="outage-key-0001")
-    monkeypatch.setattr("dandeliion.client.simulator.time.sleep", lambda _delay: None)
-    # The second failed poll happens exactly when the 30-second tolerance runs out.
-    clock = iter([0.0, 30.0])
-    monkeypatch.setattr("dandeliion.client.simulator.time.monotonic", lambda: next(clock))
 
     with pytest.raises(DandeliionAPIException) as raised:
         solution.join()
@@ -1278,9 +1291,10 @@ def test_join_gives_up_once_the_outage_outlasts_the_tolerance(monkeypatch):
     assert raised.value.run_id == RUN_ID
     assert raised.value.idempotency_key == "outage-key-0001"
     assert len(session.calls) == 7
+    assert poll_clock.now == 15  # First failure at 1 second, followed by 14 seconds of outage.
 
 
-def test_outage_tolerance_restarts_after_a_successful_poll(monkeypatch):
+def test_outage_tolerance_restarts_after_a_successful_poll(poll_clock):
     """Measure each outage separately instead of adding unrelated failures together."""
     session = FakeSession(
         FakeResponse(status_code=202, json_data=run_payload("queued")),
@@ -1289,55 +1303,129 @@ def test_outage_tolerance_restarts_after_a_successful_poll(monkeypatch):
         *[requests.ConnectionError("down")] * 3,
         FakeResponse(status_code=200, json_data=run_payload("succeeded")),
     )
-    simulator = Simulator(API_ROOT, TOKEN, poll_outage_tolerance=30, _session=session)
+    # Both outages last 11.5 seconds. Only the successful poll between them resets the budget.
+    simulator = Simulator(API_ROOT, TOKEN, poll_outage_tolerance=12, _session=session)
     solution = simulator.submit({}, is_blocking=False)
-    monkeypatch.setattr("dandeliion.client.simulator.time.sleep", lambda _delay: None)
-    # The failures are 100 seconds apart, but a successful poll separates them.
-    clock = iter([0.0, 100.0])
-    monkeypatch.setattr("dandeliion.client.simulator.time.monotonic", lambda: next(clock))
 
     solution.join()
 
     assert solution.status == "succeeded"
+    assert poll_clock.now == 25
 
 
-def test_join_raises_permanent_poll_errors_immediately(monkeypatch):
+@pytest.mark.parametrize(("status", "code"), [(404, "not_found"), (503, "authorization_unknown")])
+def test_join_raises_permanent_poll_errors_immediately(poll_clock, status, code):
     """Do not wait out an error that retrying cannot fix."""
     session = FakeSession(
         FakeResponse(status_code=202, json_data=run_payload("queued")),
         FakeResponse(
-            status_code=404,
-            json_data={"error": {"code": "not_found", "message": "Run not found.", "request_id": "request-404"}},
+            status_code=status,
+            json_data={"error": {"code": code, "message": "Cannot retry.", "request_id": "request-1"}},
         ),
     )
     solution = Simulator(API_ROOT, TOKEN, _session=session).submit({}, is_blocking=False)
-    monkeypatch.setattr("dandeliion.client.simulator.time.sleep", lambda _delay: None)
 
     with pytest.raises(DandeliionAPIException) as raised:
         solution.join()
 
-    assert raised.value.status_code == 404
+    assert raised.value.status_code == status
+    assert raised.value.code == code
     assert raised.value.run_id == RUN_ID
     assert len(session.calls) == 2
+    assert poll_clock.sleeps == [1]
 
 
-def test_join_timeout_still_applies_during_an_outage(monkeypatch):
+def test_join_timeout_still_applies_during_an_outage(poll_clock):
     """Let the caller's own wait limit end a join even while polls are failing."""
     session = FakeSession(
         FakeResponse(status_code=202, json_data=run_payload("queued")),
         *[requests.ConnectionError("down")] * 3,
     )
     solution = Simulator(API_ROOT, TOKEN, _session=session).submit({}, is_blocking=False)
-    monkeypatch.setattr("dandeliion.client.simulator.time.sleep", lambda _delay: None)
-    # Clock reads, in order: deadline, remaining time, start of the outage, remaining time.
-    clock = iter([0.0, 0.0, 2.0, 6.0])
-    monkeypatch.setattr("dandeliion.client.simulator.time.monotonic", lambda: next(clock))
 
     with pytest.raises(DandeliionTimeoutError) as raised:
         solution.join(timeout=5)
 
     assert raised.value.code == "join_timeout"
     assert raised.value.run_id == RUN_ID
+    assert poll_clock.now == 5
+    assert len(session.calls) == 4
+
+
+def test_join_expires_before_the_next_outage_poll(poll_clock):
+    """Stop at the outage deadline without accepting a later recovery."""
+    session = FakeSession(
+        FakeResponse(status_code=202, json_data=run_payload()),
+        unavailable(),
+        FakeResponse(json_data=run_payload("succeeded")),
+    )
+    simulator = Simulator(API_ROOT, TOKEN, max_attempts=1, poll_outage_tolerance=1, _session=session)
+    with pytest.raises(DandeliionAPIException) as raised:
+        simulator.submit({}, idempotency_key="short-outage-key")
+
+    assert poll_clock.sleeps == [1, 1]
+    assert len(session.calls) == 2
+    assert raised.value.status_code == 503
+    assert raised.value.request_id == "request-503"
+    assert raised.value.run_id == RUN_ID
+    assert raised.value.idempotency_key == "short-outage-key"
+
+
+def test_join_respects_retry_after_on_last_attempt(poll_clock):
+    """Carry the server's minimum delay from one exhausted poll to the next."""
+    busy = unavailable()
+    busy.headers["Retry-After"] = "60"
+    session = FakeSession(
+        FakeResponse(status_code=202, json_data=run_payload()),
+        busy,
+        FakeResponse(json_data=run_payload("succeeded")),
+    )
+    solution = Simulator(API_ROOT, TOKEN, max_attempts=1, _session=session).submit({})
+    assert solution.status == "succeeded"
+    assert poll_clock.sleeps == [1, 60]
+
+
+@pytest.mark.parametrize(
+    ("timeout", "expected_time", "code"),
+    [(3, 3, "join_timeout"), (5, 5, "join_timeout"), (6, 5, "service_unavailable")],
+)
+def test_join_bounds_retries_within_a_poll(poll_clock, timeout, expected_time, code):
+    """Stop an inner Retry-After delay at whichever deadline comes first."""
+    busy = unavailable()
+    busy.headers["Retry-After"] = "60"
+    session = FakeSession(
+        FakeResponse(status_code=202, json_data=run_payload()),
+        busy,
+        FakeResponse(json_data=run_payload("succeeded")),
+    )
+    simulator = Simulator(API_ROOT, TOKEN, poll_outage_tolerance=4, _session=session)
+    solution = simulator.submit({}, is_blocking=False)
+    with pytest.raises(DandeliionAPIException) as raised:
+        solution.join(timeout=timeout)
+    assert raised.value.code == code
+    assert busy.closed
+    assert poll_clock.now == expected_time
+    assert len(session.calls) == 2
+    assert session.calls[1][2]["timeout"][1] == timeout - 1
+
+
+@pytest.mark.parametrize("status", [200, 404])
+def test_join_rejects_a_late_response(poll_clock, status):
+    """Enforce the timeout even if the request returns a terminal state or an error."""
+
+    class SlowSession(FakeSession):
+        def request(self, method, url, **kwargs):
+            if method == "GET":
+                poll_clock.now += 3
+            return super().request(method, url, **kwargs)
+
+    late = FakeResponse(status_code=status, json_data=run_payload("succeeded") if status == 200 else {})
+    session = SlowSession(FakeResponse(status_code=202, json_data=run_payload()), late)
+    solution = Simulator(API_ROOT, TOKEN, _session=session).submit({}, is_blocking=False)
+    with pytest.raises(DandeliionTimeoutError):
+        solution.join(timeout=2)
+    assert late.closed
+    assert solution._run["status"] == "queued"
 
 
 def test_blocking_submit_error_names_the_accepted_run():
@@ -1740,3 +1828,69 @@ def test_restore_names_unsupported_bundle_versions(tmp_path):
     legacy.write_text(json.dumps({"format_version": 2, "Run": {"id": "old"}}))
     with pytest.raises(DandeliionInterfaceException, match="Unsupported v1"):
         Simulator.restore(legacy)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "different_run",
+        "wrong_version",
+        "wrong_catalog",
+        "changed_completion",
+        "invalid_log",
+        "missing_solution",
+        "wrong_fields",
+        "scalar",
+        "truncated",
+    ],
+)
+def test_restored_bundle_copy_rejects_changed_source(tmp_path, damage):
+    """Keep a good destination intact if the backing file was replaced or damaged."""
+    source = tmp_path / "latest.json"
+    target = tmp_path / "backup.json"
+    bundle = {
+        "format": "dandeliion-client-solution",
+        "format_version": 2,
+        "run": {key: value for key, value in run_payload("succeeded").items() if key != "urls"},
+        "client": {"idempotency_key": "restore-key-001", "log_offset": 0},
+        "log": "",
+        "result": {"Solution": {"Time [s]": [0], "Voltage [V]": [4.2]}},
+    }
+    original = json.dumps(bundle).encode()
+    source.write_bytes(original)
+    target.write_bytes(original)
+    restored = Simulator.restore(source, api_url=API_ROOT, api_key=TOKEN)
+    session = FakeSession()
+    restored._sim._session = session
+
+    if damage == "different_run":
+        bundle["run"]["id"] = str(uuid.uuid4())
+    elif damage == "wrong_version":
+        bundle["format_version"] = 3
+    elif damage == "wrong_catalog":
+        bundle["run"]["artifacts"]["solution_fields"] = ["Time [s]"]
+    elif damage == "changed_completion":
+        bundle["run"]["artifacts"]["completion_status"] = "partial"
+    elif damage == "invalid_log":
+        bundle["log"] = None
+    elif damage == "missing_solution":
+        bundle["result"] = {}
+    elif damage == "wrong_fields":
+        del bundle["result"]["Solution"]["Voltage [V]"]
+    elif damage == "scalar":
+        bundle["result"]["Solution"]["Time [s]"] = 0
+    changed = json.dumps(bundle).encode()
+    if damage == "truncated":
+        changed = changed[:-1]
+    source.write_bytes(changed)
+
+    # Validate even a dump onto the backing path itself, without rewriting it.
+    for destination in (target, source):
+        with pytest.raises(DandeliionAPIException) as raised:
+            restored.dump(destination)
+        assert raised.value.run_id == RUN_ID
+        assert raised.value.idempotency_key == "restore-key-001"
+        assert target.read_bytes() == original
+        assert source.read_bytes() == changed
+        assert set(tmp_path.iterdir()) == {source, target}
+    assert not session.calls

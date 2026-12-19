@@ -402,7 +402,7 @@ def _result_array(value: Any, label: str) -> np.ndarray:
 
 
 def _validate_streamed_bundle_result(filepath: Path, expected_fields: list[str]) -> None:
-    """Incrementally validate a downloaded result and its ordered field names."""
+    """Incrementally validate a bundle's result and its ordered field names."""
     result_started = False
     result_finished = False
     solution_started = False
@@ -438,11 +438,77 @@ def _validate_streamed_bundle_result(filepath: Path, expected_fields: list[str])
     except DandeliionAPIException:
         raise
     except (OSError, ijson.JSONError, UnicodeError, ValueError) as exc:
-        raise DandeliionAPIException("The API returned invalid full-result JSON.") from exc
+        raise DandeliionAPIException("The bundle contains invalid full-result JSON.") from exc
     if not result_started or not result_finished or not solution_started or not solution_finished:
-        raise DandeliionAPIException("The API result does not contain a complete Solution object.")
+        raise DandeliionAPIException("The bundle result does not contain a complete Solution object.")
     if fields != expected_fields:
         raise DandeliionAPIException("The full result fields do not match run metadata.")
+
+
+def _validate_bundle_copy(filepath: Path, solution: Solution) -> None:
+    """Verify that a local copy still contains the restored run and its result."""
+    # Reuse the offline reader to check all metadata, including older v2 bundles.
+    # Restore is lazy, so the streamed validation below still checks the result.
+    try:
+        copied = Simulator.restore(filepath)
+    except DandeliionInterfaceException as exc:
+        raise DandeliionAPIException("The source file is no longer a supported solution bundle.") from exc
+    if copied.run_id != solution.run_id:
+        raise DandeliionAPIException("The source bundle now belongs to a different run.")
+    fields = solution._run["artifacts"]["solution_fields"]
+    if (
+        not copied._local_result
+        or copied._run["artifacts"]["solution_fields"] != fields
+        or copied.completion_status != solution.completion_status
+    ):
+        raise DandeliionAPIException("The source bundle no longer matches the restored result metadata.")
+    _validate_streamed_bundle_result(filepath, fields)
+
+
+class _PollWait:
+    """Share the deadlines for one blocking wait across polls and HTTP retries."""
+
+    def __init__(self, run_id: str, timeout: float | None, tolerance: float):
+        self.run_id = run_id
+        self.timeout = timeout
+        self.tolerance = tolerance
+        self.deadline = time.monotonic() + timeout if timeout is not None else math.inf
+        self.outage_deadline = math.inf
+        self.last_error: DandeliionAPIException | None = None
+
+    def failed(self, error: DandeliionAPIException) -> None:
+        """Start timing a continuous outage on its first failed attempt."""
+        # Zero preserves the ordinary retry policy for a single poll.
+        if self.tolerance and self.last_error is None:
+            self.outage_deadline = time.monotonic() + self.tolerance
+        self.last_error = error
+
+    def recovered(self) -> None:
+        """A successful poll ends the outage without extending the caller's wait."""
+        self.outage_deadline = math.inf
+        self.last_error = None
+
+    def remaining(self) -> float:
+        """Return the remaining seconds or raise the error for the earlier deadline."""
+        remaining = min(self.deadline, self.outage_deadline) - time.monotonic()
+        if remaining > 0:
+            return remaining
+        if self.outage_deadline < self.deadline:
+            assert self.last_error is not None
+            raise self.last_error
+        raise DandeliionTimeoutError(
+            f"Run {self.run_id} did not become terminal within {self.timeout} seconds.",
+            code="join_timeout",
+        )
+
+
+def _wait_for_retry(error: DandeliionAPIException, attempt: int, poll_wait: _PollWait | None) -> None:
+    """Apply the normal request backoff within any active polling deadlines."""
+    delay = error.retry_after if error.retry_after is not None else 0.5 * (2**attempt)
+    if poll_wait is not None:
+        poll_wait.failed(error)
+        delay = min(delay, poll_wait.remaining())
+    time.sleep(delay)
 
 
 class Simulator:
@@ -485,9 +551,10 @@ class Simulator:
                 status polls.
             max_attempts: Total attempts for retryable requests, including the
                 first attempt.
-            poll_outage_tolerance: Number of seconds a blocking wait keeps
-                polling while the API is unreachable or temporarily failing
-                before it gives up. ``0`` gives up on the first failed poll.
+            poll_outage_tolerance: Seconds from the first transient failure
+                to allow for retries and further polls. A successful poll
+                resets this limit. ``0`` stops after the first poll exhausts
+                its usual request attempts.
             _session: Internal test hook for supplying a requests-compatible
                 session. Application code should leave this unset.
 
@@ -589,8 +656,9 @@ class Simulator:
     @staticmethod
     def _is_transient(exc: DandeliionAPIException) -> bool:
         """Return whether an error is a temporary transport or service failure."""
-        # The same conditions _request() retries, judged after its attempts ran out.
-        return exc.code == "transport_error" or exc.status_code in RETRYABLE_STATUSES
+        if exc.status_code is None:
+            return exc.code == "transport_error"
+        return exc.status_code in RETRYABLE_STATUSES and exc.code != "authorization_unknown"
 
     @staticmethod
     def _error_payload(response: requests.Response) -> dict[str, Any]:
@@ -644,10 +712,9 @@ class Simulator:
         response: requests.Response,
         *,
         idempotency_key: str | None = None,
-        parsed_error: dict[str, Any] | None = None,
     ) -> DandeliionAPIException:
         """Create the appropriate public exception for an error response."""
-        error = parsed_error or self._error_payload(response)
+        error = self._error_payload(response)
         message = f"DandeLiion API request failed ({response.status_code}, {error['code']}): {error['message']}"
         kwargs = {
             "status_code": response.status_code,
@@ -681,11 +748,16 @@ class Simulator:
         result_request: bool = False,
         idempotency_key: str | None = None,
         submission: bool = False,
+        poll_wait: _PollWait | None = None,
     ) -> requests.Response:
         """Execute one bounded, redirect-free request with retry handling."""
         expected = set(expected_status)
-        last_transport_error: requests.RequestException | None = None
         for attempt in range(self.max_attempts):
+            timeout = self.result_timeout if result_request else self.request_timeout
+            if poll_wait is not None:
+                # Check again after sleeping, including before every internal retry.
+                remaining = poll_wait.remaining()
+                timeout = min(timeout[0], remaining), min(timeout[1], remaining)
             try:
                 response = self._session.request(
                     method,
@@ -693,20 +765,20 @@ class Simulator:
                     headers=self._headers(headers),
                     data=data,
                     params=params,
-                    timeout=self.result_timeout if result_request else self.request_timeout,
+                    timeout=timeout,
                     allow_redirects=False,
                     stream=stream,
                 )
             except requests.RequestException as exc:
-                last_transport_error = exc
-                if attempt + 1 < self.max_attempts:
-                    time.sleep(0.5 * (2**attempt))
-                    continue
-                raise DandeliionAPIException(
+                failure = DandeliionAPIException(
                     "Could not communicate with the DandeLiion API.",
                     code="transport_error",
                     idempotency_key=idempotency_key,
-                ) from exc
+                )
+                if attempt + 1 == self.max_attempts:
+                    raise failure from exc
+                _wait_for_retry(failure, attempt, poll_wait)
+                continue
 
             if 300 <= response.status_code < 400:
                 response.close()
@@ -726,29 +798,13 @@ class Simulator:
                     )
                 return response
 
-            error = self._error_payload(response)
-            retryable = response.status_code in RETRYABLE_STATUSES
-            if submission and response.status_code == 409 and error["code"] == "submission_in_progress":
-                retryable = True
-            if error["code"] == "authorization_unknown":
-                retryable = False
-            if retryable and attempt + 1 < self.max_attempts:
-                delay = self._retry_after(response)
-                response.close()
-                time.sleep(delay if delay is not None else 0.5 * (2**attempt))
-                continue
-            response_error = self._exception_for_response(
-                response,
-                idempotency_key=idempotency_key,
-                parsed_error=error,
-            )
+            response_error = self._exception_for_response(response, idempotency_key=idempotency_key)
             response.close()
-            raise response_error
-        raise DandeliionAPIException(
-            "Could not communicate with the DandeLiion API.",
-            code="transport_error",
-            idempotency_key=idempotency_key,
-        ) from last_transport_error
+            in_progress = submission and response.status_code == 409 and response_error.code == "submission_in_progress"
+            if attempt + 1 == self.max_attempts or not (in_progress or self._is_transient(response_error)):
+                raise response_error
+            _wait_for_retry(response_error, attempt, poll_wait)
+        raise AssertionError("max_attempts must be positive")
 
     def submit(
         self,
@@ -964,12 +1020,12 @@ class Simulator:
         return Solution(sim=self, run=run, time_column="Time [s]")
 
     @_with_run_context
-    def _refresh(self, solution: Solution) -> str:
+    def _refresh(self, solution: Solution, *, poll_wait: _PollWait | None = None) -> str:
         """Refresh one solution's run metadata and return its status."""
         if not self._online:
             raise DandeliionAPIException("This incomplete solution is offline. Restore it with api_url and api_key.")
         url = solution._run["urls"]["self"]
-        response = self._request("GET", url, expected_status={200})
+        response = self._request("GET", url, expected_status={200}, poll_wait=poll_wait)
         try:
             run = _validate_run(
                 response.json(),
@@ -980,6 +1036,9 @@ class Simulator:
             raise DandeliionAPIException("The API returned invalid run JSON.") from exc
         finally:
             response.close()
+        # Socket timeouts bound individual operations, not the entire request.
+        if poll_wait is not None:
+            poll_wait.remaining()
         solution._set_run(run)
         return run["status"]
 
@@ -1005,52 +1064,37 @@ class Simulator:
             raise DandeliionAPIException(
                 "Cannot join an incomplete offline solution. Restore it with api_url and api_key."
             )
-        deadline = time.monotonic() + timeout if timeout is not None else None
+        wait = _PollWait(solution.run_id, timeout, self.poll_outage_tolerance)
         delay = self.poll_interval
         previous = solution._run["status"]
-        # Monotonic time at which the current run of failed polls began, if any.
-        outage_started: float | None = None
+        outage_logged = False
         while solution._run["status"] not in TERMINAL_STATUSES:
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise DandeliionTimeoutError(
-                        f"Run {solution.run_id} did not become terminal within {timeout} seconds.",
-                        code="join_timeout",
-                    )
-                sleep_for = min(delay, remaining)
-            else:
-                sleep_for = delay
-            time.sleep(sleep_for)
+            time.sleep(min(delay, wait.remaining()))
             try:
-                current = self._refresh(solution)
+                current = self._refresh(solution, poll_wait=wait)
             except DandeliionAPIException as exc:
-                # A wait can last hours while one poll has only a few seconds of
-                # retries. The run keeps executing through a network or API blip, so
-                # keep waiting until the outage has outlasted the tolerance instead of
-                # abandoning the run. Permanent errors (such as 404) still raise at once.
-                if not self._is_transient(exc):
+                # A deadline may already have expired inside the request loop.
+                # Propagate that exception once, with its original traceback.
+                if isinstance(exc, DandeliionTimeoutError) or exc is wait.last_error:
                     raise
-                # The clock is read only on this failure path, so a healthy wait makes
-                # exactly the same calls as before.
-                now = time.monotonic()
-                first_failure = outage_started is None
-                if outage_started is None:
-                    outage_started = now
-                if now - outage_started >= self.poll_outage_tolerance:
+                transient = self._is_transient(exc)
+                if transient:
+                    wait.failed(exc)
+                remaining = wait.remaining()
+                if not transient or not self.poll_outage_tolerance:
                     raise
-                if first_failure:
-                    # Say once per outage why the wait is taking longer; never per poll.
+                if not outage_logged:
                     logger.warning(
                         "Status polling for run %s is failing (%s); retrying for up to %.0f seconds.",
                         solution.run_id,
                         exc.code or exc.status_code,
-                        self.poll_outage_tolerance,
+                        remaining,
                     )
-                # Back off fully while the API is unreachable.
-                delay = self.max_poll_interval
+                    outage_logged = True
+                delay = max(self.max_poll_interval, exc.retry_after or 0.0)
                 continue
-            outage_started = None
+            wait.recovered()
+            outage_logged = False
             delay = self.poll_interval if current != previous else min(delay * 1.5, self.max_poll_interval)
             previous = current
 
@@ -1173,9 +1217,12 @@ class Simulator:
         solution._set_run(run)
         return run["status"]
 
-    def _copy_bundle(self, source: Path, target: Path) -> None:
-        """Atomically copy an existing offline bundle to another path."""
+    def _copy_bundle(self, solution: Solution, target: Path) -> None:
+        """Atomically copy a restored bundle after validating the local result."""
+        source = solution._bundle_path
+        assert source is not None
         if source.resolve() == target.resolve():
+            _validate_bundle_copy(source, solution)
             return
         temporary: Path | None = None
         try:
@@ -1191,6 +1238,9 @@ class Simulator:
                     shutil.copyfileobj(input_file, destination, DOWNLOAD_CHUNK_SIZE)
                 destination.flush()
                 os.fsync(destination.fileno())
+            # The source path can be reused after restore. Check the exact bytes
+            # we are about to publish before replacing a previous backup.
+            _validate_bundle_copy(temporary, solution)
             os.replace(temporary, target)
             temporary = None
         finally:
@@ -1209,7 +1259,7 @@ class Simulator:
         # Downloading it again (as an online simulator used to) fails once the API
         # has expired the artifact, although nothing is missing locally.
         if solution._bundle_path is not None and solution._local_result:
-            self._copy_bundle(solution._bundle_path, target)
+            self._copy_bundle(solution, target)
             return
 
         if self._online and solution._run["status"] not in TERMINAL_STATUSES:

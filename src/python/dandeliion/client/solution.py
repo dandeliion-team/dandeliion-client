@@ -185,7 +185,6 @@ class Solution(Mapping[str, np.ndarray]):
         """Warn once that a succeeded run published only part of the simulation."""
         if self._partial_warned or self._run["artifacts"].get("completion_status") != "partial":
             return
-        self._partial_warned = True
         # The run is reported as "succeeded", so without this a result that stops
         # early is indistinguishable from a complete one. stacklevel=4 points the
         # warning at the caller's line (caller -> mapping method -> field check).
@@ -196,6 +195,8 @@ class Solution(Mapping[str, np.ndarray]):
             DandeliionPartialResultWarning,
             stacklevel=4,
         )
+        # A warning promoted to an exception must still block the next read.
+        self._partial_warned = True
 
     def _available_fields(self) -> list[str]:
         """Return result field names after confirming the run succeeded."""

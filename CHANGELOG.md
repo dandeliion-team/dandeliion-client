@@ -22,8 +22,8 @@ All notable changes to this project will be documented in this file.
   for up to `poll_outage_tolerance` seconds (300 by default) instead of failing
   on the first unreachable poll; set it to `0` for the previous behaviour
 - `key in solution` checks the result field catalog without downloading data
-- `dump()` on a solution restored from a complete bundle copies that bundle
-  instead of downloading the result again
+- `dump()` on a solution restored from a complete bundle validates the local
+  copy before replacing the destination and skips a second download
 - API validation errors are reported with their real code and message
 - Clearer errors for unsupported bundle versions and for finished runs that
   have no result

@@ -74,10 +74,12 @@ simulator = dandeliion.Simulator(
 )
 ```
 
-`poll_outage_tolerance` is the number of seconds a waiting `solve()` or
-`join()` keeps polling while the API is unreachable before it gives up (see
-[Finding and reattaching to runs](#finding-and-reattaching-to-runs)). Set it to
-`0` to give up on the first failed poll.
+`poll_outage_tolerance` limits how long a blocking wait keeps trying after
+the first transient failure. It includes request retries and the delays
+between polls. A successful poll resets the outage timer. An overall
+`join(timeout=...)` limit still applies. Set the tolerance to `0` to stop
+after the first poll exhausts its usual request attempts. See
+[Finding and reattaching to runs](#finding-and-reattaching-to-runs).
 
 Every submission receives an idempotency key. The client generates one by
 default and reuses it for bounded transport retries, or the caller can provide
@@ -540,8 +542,9 @@ later with explicit credentials. Client 2.x intentionally rejects legacy v1
 restore files.
 
 A bundle keeps the result's completion status, so a restored partial result is
-still reported as partial. Saving a solution that was restored from a complete
-bundle copies that bundle and needs no connection.
+still reported as partial. Saving a solution restored from a complete bundle
+copies that bundle locally. The client checks the run ID, metadata and result
+structure before replacing the destination.
 
 ## Migrating from client 1.x
 

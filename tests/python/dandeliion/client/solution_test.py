@@ -284,6 +284,27 @@ def test_partial_result_warns_once_on_field_access():
         assert len(solution) == 2
 
 
+def test_partial_result_warning_as_error_blocks_repeated_reads():
+    """Keep rejecting partial data while the caller treats its warning as an error."""
+    partial = run()
+    partial["artifacts"]["completion_status"] = "partial"
+    simulator = simulator_with_fields()
+    solution = Solution(simulator, partial, time_column="Time [s]")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DandeliionPartialResultWarning)
+        for _attempt in range(2):
+            with pytest.raises(DandeliionPartialResultWarning, match=RUN_ID):
+                _ = solution["Voltage [V]"]
+    simulator._fetch_fields.assert_not_called()
+
+    # With the strict filter removed, normal reads should still warn exactly once.
+    with pytest.warns(DandeliionPartialResultWarning, match=RUN_ID) as caught:
+        _ = solution["Voltage [V]"]
+        _ = solution["Time [s]"]
+    assert len(caught) == 1
+
+
 @pytest.mark.parametrize("completion_status", ["complete", None])
 def test_complete_and_legacy_results_do_not_warn(completion_status):
     """Leave complete results and results of unknown status free of the warning."""
