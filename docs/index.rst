@@ -105,7 +105,7 @@ The following code is an example for how to write a python script to run a simul
   solution.dump(solution_file)
   restored_solution = dandeliion.Simulator.restore(solution_file)
 
-Client 2.0 uses API v2 REST polling rather than WebSockets. It supports the
+Client 2.x uses API v2 REST polling rather than WebSockets. It supports the
 ``queued``, ``running``, ``cancel_requested``, ``succeeded``, ``failed``,
 ``cancelled``, and ``timed_out`` states. Complete results are streamed into
 versioned restore bundles, and unfinished bundles require an explicit API URL
@@ -126,8 +126,23 @@ explicit key::
 running work can be cancelled with ``solution.cancel()``.
 
 API failures expose ``status_code``, ``code``, ``message``, ``request_id``,
-``authorization_request_id``, ``retry_after``, and ``idempotency_key``.
-``authorization_unknown`` is never automatically retried.
+``authorization_request_id``, ``retry_after``, ``idempotency_key``, and
+``run_id``. ``authorization_unknown`` is never automatically retried.
+
+A run reported as ``succeeded`` can hold a partial result when the solver
+stopped early. ``solution.completion_status`` returns ``"complete"``,
+``"partial"`` or ``None``, and the first read of a partial result emits
+``DandeliionPartialResultWarning``. ``solution.result_expires_at`` gives the
+time until which the API serves the result.
+
+``simulator.list_runs()`` iterates over the runs that belong to the token, and
+``simulator.attach(run_id)`` returns a solution for one of them. Waiting keeps
+polling through API outages shorter than ``poll_outage_tolerance`` seconds
+(300 by default). An error raised for an accepted run carries its ``run_id``,
+so the run can be reattached instead of submitted again::
+
+  solution = simulator.attach(exc.run_id)
+  solution.join()
 
 Incomplete bundles contain ``result: null``. Reconnect them only by explicitly
 supplying both values, so persisted data can never choose where the token is
@@ -155,6 +170,7 @@ where the following classes & methods have been used:
    dandeliion.client.TokenValidation
    dandeliion.client.DandeliionAPIException
    dandeliion.client.DandeliionInterfaceException
+   dandeliion.client.DandeliionPartialResultWarning
    dandeliion.client.DandeliionTimeoutError
    dandeliion.client.DandeliionTokenValidationError
    dandeliion.client.solve

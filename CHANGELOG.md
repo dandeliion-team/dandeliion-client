@@ -3,6 +3,40 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.1.0]
+
+### Added
+
+- `Solution.completion_status` and `DandeliionPartialResultWarning`: a run that
+  succeeded with only part of its result is now identified, and reading such a
+  result warns once
+- `Solution.result_expires_at`, the time until which the API serves a result
+- `Simulator.list_runs()` and `Simulator.attach()` to find existing runs and
+  reattach to one without a saved bundle
+- `poll_outage_tolerance` simulator setting and `run_id` on
+  `DandeliionAPIException`
+
+### Changed
+
+- `join()` and blocking `solve()`/`submit()` keep polling through API outages
+  for up to `poll_outage_tolerance` seconds (300 by default) instead of failing
+  on the first unreachable poll; set it to `0` for the previous behaviour
+- `key in solution` checks the result field catalog without downloading data
+- `dump()` on a solution restored from a complete bundle copies that bundle
+  instead of downloading the result again
+- API validation errors are reported with their real code and message
+- Clearer errors for unsupported bundle versions and for finished runs that
+  have no result
+
+### Fixed
+
+- Drive cycles built from integer NumPy arrays are no longer rejected as
+  invalid JSON
+- Errors raised after an accepted submission keep its idempotency key
+- The production smoke workflow points at the moved example BPX file
+- The power drive-cycle example in the README no longer raises `TypeError`
+- `Experiment` is listed among the package's public names
+
 ## [2.0.0]
 
 ### Added

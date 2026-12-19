@@ -21,7 +21,7 @@ The DandeLiion client is a client software written in Python to submit/run Dande
 pip install dandeliion-client
 ```
 
-**NOTE:** DandeLiion client 2.0 supports Python 3.10 through 3.13.
+**NOTE:** DandeLiion client 2.x supports Python 3.10 through 3.13.
 
 As of client version 1.1, `pybamm` is an optional dependency and will only be installed if you run:
 
@@ -54,7 +54,7 @@ api_key = "API_TOKEN"
 simulator = dandeliion.Simulator(api_url, api_key)
 ```
 
-Client 2.0 communicates exclusively with DandeLiion API v2. The service root,
+Client 2.x communicates exclusively with DandeLiion API v2. The service root,
 `/api/v2`, or the complete `/api/v2/runs` URL may be supplied. Legacy `/v1`
 URLs are rejected.
 
@@ -70,8 +70,14 @@ simulator = dandeliion.Simulator(
     poll_interval=1,
     max_poll_interval=10,
     max_attempts=3,
+    poll_outage_tolerance=300,
 )
 ```
+
+`poll_outage_tolerance` is the number of seconds a waiting `solve()` or
+`join()` keeps polling while the API is unreachable before it gives up (see
+[Finding and reattaching to runs](#finding-and-reattaching-to-runs)). Set it to
+`0` to give up on the first failed poll.
 
 Every submission receives an idempotency key. The client generates one by
 default and reuses it for bounded transport retries, or the caller can provide
@@ -89,6 +95,10 @@ If a response is lost, submitting the same JSON and key returns the original
 run without consuming a second Token Portal use. Reusing a key with different
 input raises `DandeliionAPIException` with
 `code == "idempotency_conflict"`.
+
+`simulator.submit()` sends the dictionary exactly as given. The API requires a
+`Parameterisation` → `User-defined` object in it, which may be empty;
+`dandeliion.solve()` adds one for you.
 
 ## Token validation details
 
@@ -127,9 +137,10 @@ except dandeliion.DandeliionTokenValidationError as exc:
 
 Other API failures remain `DandeliionAPIException` instances. They expose
 structured `status_code`, `code`, `message`, `request_id`,
-`authorization_request_id`, `retry_after`, and `idempotency_key` attributes. An
-`authorization_unknown` response is never automatically retried; provide its
-`authorization_request_id` to support for reconciliation.
+`authorization_request_id`, `retry_after`, `idempotency_key`, and `run_id`
+attributes. `run_id` is set whenever the failure concerns a run the API has
+already accepted. An `authorization_unknown` response is never automatically
+retried; provide its `authorization_request_id` to support for reconciliation.
 
 ## Simulation parameters and models
 
@@ -255,7 +266,7 @@ or
 # Power vs time
 extra_params["Time series input"] = {
     "Time [s]": drive_cycle[:, 0].tolist(),
-    "Power [W]": -drive_cycle[:, 1].tolist(),
+    "Power [W]": (-drive_cycle[:, 1]).tolist(),
 }
 ```
 
@@ -310,7 +321,7 @@ Possible `solution.status` values:
 | `queued`  | The simulation is in the queue and will be started as soon as possible |
 | `running` | The simulation is currently running (use `solution.log` to get more details) |
 | `cancel_requested` | Cancellation has been requested and the provider is stopping |
-| `succeeded` | The simulation completed successfully |
+| `succeeded` | A usable result is available. It can be complete or partial (see [Partial results](#partial-results)) |
 | `failed`  | The simulation has failed. Print `solution.log` for more details. |
 | `cancelled` | The simulation was cancelled |
 | `timed_out` | The simulation exceeded its backend runtime limit |
@@ -366,10 +377,45 @@ restored_solution = dandeliion.Simulator.restore(
 )
 ```
 
-Client 2.0 restore bundles never persist the API token, API origin, or reusable
+Client 2.x restore bundles never persist the API token, API origin, or reusable
 server URLs. Reconnecting an unfinished bundle therefore requires both an
 explicit v2 `api_url` and `api_key`; this prevents a modified file from sending
 credentials to an attacker-controlled host.
+
+## Finding and reattaching to runs
+
+A run can also be picked up without a saved file. List the runs that belong to
+your token, newest first, or attach to one by its ID:
+
+```python
+for run in simulator.list_runs(limit=10):
+    print(run.run_id, run.status)
+
+solution = simulator.attach("7ad965d1-7c66-47eb-b095-25a2c4c52f0f")
+```
+
+Neither call consumes a Token Portal use. The API reports a run that was
+submitted with a different token as not found.
+
+While waiting, `solve()` and `join()` keep polling through a short network or
+API outage (five minutes by default, see `poll_outage_tolerance`). If a wait
+still fails, the simulation keeps running on the server. The error then carries
+the run ID, so reattach instead of submitting again:
+
+```python
+try:
+    solution = dandeliion.solve(simulator=simulator, params=params)
+except dandeliion.DandeliionAPIException as exc:
+    if exc.run_id is None:
+        raise  # no run ID is known, so there is nothing to reattach to
+    solution = simulator.attach(exc.run_id)
+    solution.join()
+```
+
+An error without a `run_id` can still follow a submission that reached the API,
+for example when its response was lost. In that case submit again with the
+same `idempotency_key` (available as `exc.idempotency_key`), which returns the
+original run.
 
 ## Accessing simulation results
 
@@ -380,9 +426,11 @@ for key in sorted(solution.keys()):
     print(key)
 ```
 
-Currently available outputs:
+Example outputs (the exact list depends on the model version and options, so
+inspect `solution.keys()` for the fields of your own run):
 
 ```txt
+Charge [A.h]
 Current [A]
 Electrolyte concentration [mol.m-3]
 Electrolyte potential [V]
@@ -451,6 +499,25 @@ V_vs_t_eval = solution["Voltage [V]"](t=t_eval)
 
 This is a linear interpolation with constant extrapolation.
 
+### Partial results
+
+The API reports a run as `succeeded` whenever a usable result was saved, even
+if the solver stopped before the experiment finished. Check this before
+treating a result as the whole simulation:
+
+```python
+print(solution.completion_status)  # "complete", "partial", or None if unknown
+```
+
+The first time a partial result is read, the client also emits a
+`DandeliionPartialResultWarning`. A partial result keeps every saved sample, so
+look at its final `Time [s]` value and at `solution.log` to see where it
+stopped.
+
+Results stay on the server for a limited time. `solution.result_expires_at`
+gives that time as a timezone-aware `datetime`; save the result before then
+as described below.
+
 ## Save and load simulation results
 
 The entire solution can be saved as an atomic, versioned JSON bundle:
@@ -469,8 +536,12 @@ For successful runs, `dump()` streams the complete API result directly into
 the bundle without materialising it in memory. Restored result fields are
 parsed lazily, so `solution["field"]` loads only the fields needed by the
 caller. Incomplete runs are stored with `result: null` and can be reconnected
-later with explicit credentials. Client 2.0 intentionally rejects legacy v1
+later with explicit credentials. Client 2.x intentionally rejects legacy v1
 restore files.
+
+A bundle keeps the result's completion status, so a restored partial result is
+still reported as partial. Saving a solution that was restored from a complete
+bundle copies that bundle and needs no connection.
 
 ## Migrating from client 1.x
 
@@ -482,7 +553,7 @@ restore files.
   `solution.status` now use bounded REST polling.
 - Treat `DandeliionAPIException` as a structured error and retain
   `idempotency_key` when manually replaying an uncertain submission.
-- Recreate saved data with client 2.0. V1 restore files and v1 server runs
+- Recreate saved data with client 2.x. V1 restore files and v1 server runs
   cannot be reconnected.
 - Python 3.9 is no longer supported. Use Python 3.10–3.13.
 
