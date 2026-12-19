@@ -22,6 +22,7 @@ class DandeliionAPIException(Exception):
         authorization_request_id: str | None = None,
         retry_after: float | None = None,
         idempotency_key: str | None = None,
+        run_id: str | None = None,
     ):
         """Initialize a structured API exception.
 
@@ -33,6 +34,8 @@ class DandeliionAPIException(Exception):
             authorization_request_id: Token Portal reconciliation identifier.
             retry_after: Server-suggested retry delay in seconds.
             idempotency_key: Submission key associated with the failed request.
+            run_id: UUID of the accepted run the failure relates to, when one
+                is known. Pass it to :meth:`Simulator.attach` to reattach.
 
         """
         super().__init__(message)
@@ -43,6 +46,9 @@ class DandeliionAPIException(Exception):
         self.authorization_request_id = authorization_request_id
         self.retry_after = retry_after
         self.idempotency_key = idempotency_key
+        # An accepted run keeps executing (and has been charged) after a client-side
+        # failure, so the error must carry enough to find that run again.
+        self.run_id = run_id
 
 
 class DandeliionTokenValidationError(DandeliionAPIException):

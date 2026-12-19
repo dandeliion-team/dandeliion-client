@@ -170,6 +170,17 @@ class Solution(Mapping[str, np.ndarray]):
         """Replace cached run metadata with a newly validated snapshot."""
         self._run = run
 
+    def _error(self, message: str, *, code: str | None = None) -> DandeliionAPIException:
+        """Build an API error that names this run."""
+        # Errors raised here do not pass through the transport, which labels its own.
+        # Carrying the run ID on every error lets a caller reattach to the run.
+        return DandeliionAPIException(
+            message,
+            code=code,
+            run_id=self.run_id,
+            idempotency_key=self._idempotency_key,
+        )
+
     def _warn_if_partial(self) -> None:
         """Warn once that a succeeded run published only part of the simulation."""
         if self._partial_warned or self._run["artifacts"].get("completion_status") != "partial":
@@ -192,13 +203,10 @@ class Solution(Mapping[str, np.ndarray]):
             self._sim._get_status(self)
         if self._run["status"] != "succeeded":
             message = self._run.get("error_message") or "Solution not ready."
-            raise DandeliionAPIException(
-                message,
-                code=self._run.get("error_code") or "result_not_available",
-            )
+            raise self._error(message, code=self._run.get("error_code") or "result_not_available")
         fields = self._run["artifacts"]["solution_fields"]
         if not isinstance(fields, list):
-            raise DandeliionAPIException("Run metadata contains invalid solution fields.")
+            raise self._error("Run metadata contains invalid solution fields.")
         # Every field, key and length access passes through here, so this is the one
         # place that guarantees the user is told before reading a partial result.
         self._warn_if_partial()
@@ -218,18 +226,18 @@ class Solution(Mapping[str, np.ndarray]):
                 ):
                     if key in fields and key not in found:
                         if not isinstance(value, list):
-                            raise DandeliionAPIException(f"The restore bundle field '{key}' is not a JSON array.")
+                            raise self._error(f"The restore bundle field '{key}' is not a JSON array.")
                         array = np.asarray(value)
                         if array.ndim < 1 or not np.issubdtype(array.dtype, np.number):
-                            raise DandeliionAPIException(f"The restore bundle field '{key}' is not a numeric array.")
+                            raise self._error(f"The restore bundle field '{key}' is not a numeric array.")
                         found[key] = array
                         if len(found) == len(fields):
                             break
         except (OSError, ijson.JSONError, UnicodeError, TypeError, ValueError) as exc:
-            raise DandeliionAPIException("The restore bundle contains invalid solution data.") from exc
+            raise self._error("The restore bundle contains invalid solution data.") from exc
         if set(found) != set(fields):
             missing = ", ".join(field for field in fields if field not in found)
-            raise DandeliionAPIException(f"The restore bundle omits solution fields: {missing}.")
+            raise self._error(f"The restore bundle omits solution fields: {missing}.")
         return found
 
     def _load_fields(self, fields: list[str]) -> None:
@@ -269,9 +277,7 @@ class Solution(Mapping[str, np.ndarray]):
         self._load_fields(requested)
         if self._time_column is not None:
             if self._time_column not in self._fields:
-                raise DandeliionAPIException(
-                    f"Solution does not contain the required time field '{self._time_column}'."
-                )
+                raise self._error(f"Solution does not contain the required time field '{self._time_column}'.")
             time_values = self._fields[self._time_column]
             values = self._fields[key]
             if time_values.ndim == 1 and values.ndim == 1 and time_values.shape == values.shape:
@@ -348,9 +354,9 @@ class Solution(Mapping[str, np.ndarray]):
             # Python 3.10's fromisoformat() does not accept the "Z" suffix the API uses.
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except (AttributeError, ValueError) as exc:
-            raise DandeliionAPIException("Run metadata contains an invalid artifact expiry.") from exc
+            raise self._error("Run metadata contains an invalid artifact expiry.") from exc
         if parsed.tzinfo is None:
-            raise DandeliionAPIException("Run metadata contains a timezone-naive artifact expiry.")
+            raise self._error("Run metadata contains a timezone-naive artifact expiry.")
         return parsed
 
     @property
@@ -362,7 +368,7 @@ class Solution(Mapping[str, np.ndarray]):
         try:
             return TokenValidation.from_dict(payload)
         except (KeyError, TypeError, ValueError) as exc:
-            raise DandeliionAPIException("Run metadata contains invalid token validation data.") from exc
+            raise self._error("Run metadata contains invalid token validation data.") from exc
 
     def dump(self, filepath: str | Path) -> None:
         """Atomically write a versioned, restorable solution bundle.

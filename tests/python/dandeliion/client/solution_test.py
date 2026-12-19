@@ -314,3 +314,15 @@ def test_result_expiry_is_parsed_from_metadata():
         metadata["artifacts"]["expires_at"] = invalid
         with pytest.raises(DandeliionAPIException, match="artifact expiry"):
             _ = Solution(simulator, metadata).result_expires_at
+
+
+def test_solution_errors_name_the_run():
+    """Carry the run ID and idempotency key on errors raised by the solution itself."""
+    simulator = simulator_with_fields()
+    simulator._get_status.return_value = "queued"
+    solution = Solution(simulator, run("queued"), idempotency_key="request-0001")
+    # This error never reaches the transport, which is what labels transport errors.
+    with pytest.raises(DandeliionAPIException) as raised:
+        _ = solution["Voltage [V]"]
+    assert raised.value.run_id == RUN_ID
+    assert raised.value.idempotency_key == "request-0001"

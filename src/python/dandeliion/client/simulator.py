@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import math
@@ -13,9 +14,9 @@ import shutil
 import tempfile
 import time
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Concatenate, ParamSpec, TypeVar
 from urllib.parse import urljoin, urlparse, urlunparse
 
 import ijson
@@ -57,6 +58,44 @@ COMPLETION_STATUSES = frozenset({"complete", "partial"})
 DEFAULT_LOG_LIMIT = 64 * 1024
 DOWNLOAD_CHUNK_SIZE = 64 * 1024
 MAX_SELECTED_FIELDS = 100
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _with_run_context(
+    method: Callable[Concatenate[Any, Solution, _P], _R],
+) -> Callable[Concatenate[Any, Solution, _P], _R]:
+    """Make a solution operation's API errors name the run they concern."""
+
+    @functools.wraps(method)
+    def wrapper(self: Any, solution: Solution, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        try:
+            return method(self, solution, *args, **kwargs)
+        except DandeliionAPIException as exc:
+            # An accepted run keeps executing (and was charged) whatever fails on the
+            # client side. Record how to find it again so the caller can reattach
+            # instead of resubmitting; never overwrite a more specific value.
+            if exc.run_id is None:
+                exc.run_id = solution.run_id
+            if exc.idempotency_key is None:
+                exc.idempotency_key = solution.idempotency_key
+            raise
+
+    return wrapper
+
+
+def _accepted_run_id(payload: Any) -> str | None:
+    """Return the run UUID from an accepted-submission body, if it has a valid one."""
+    # Used only to label an error after a 202 whose body failed validation, so the
+    # caller can still reattach. A UUID is the only part of such a body that is safe
+    # to reuse: it is validated here and never used to choose a URL by itself.
+    if not isinstance(payload, Mapping):
+        return None
+    try:
+        return str(uuid.UUID(payload.get("id")))
+    except (ValueError, AttributeError, TypeError):
+        return None
 
 
 def _require_mapping(value: Any, label: str) -> Mapping[str, Any]:
@@ -370,6 +409,7 @@ class Simulator:
         poll_interval: float = 1.0,
         max_poll_interval: float = 10.0,
         max_attempts: int = 3,
+        poll_outage_tolerance: float = 300.0,
         _session: requests.Session | None = None,
     ):
         """Initialize an API v2 simulator.
@@ -391,6 +431,9 @@ class Simulator:
                 status polls.
             max_attempts: Total attempts for retryable requests, including the
                 first attempt.
+            poll_outage_tolerance: Number of seconds a blocking wait keeps
+                polling while the API is unreachable or temporarily failing
+                before it gives up. ``0`` gives up on the first failed poll.
             _session: Internal test hook for supplying a requests-compatible
                 session. Application code should leave this unset.
 
@@ -418,9 +461,19 @@ class Simulator:
             raise DandeliionInterfaceException("poll_interval must be positive and no greater than max_poll_interval.")
         if not isinstance(max_attempts, int) or isinstance(max_attempts, bool) or max_attempts < 1:
             raise DandeliionInterfaceException("max_attempts must be a positive integer.")
+        # A wait can last hours, far longer than the per-request retry budget, so the
+        # outage a wait may ride out is configured separately from max_attempts.
+        if (
+            not isinstance(poll_outage_tolerance, (int, float))
+            or isinstance(poll_outage_tolerance, bool)
+            or not math.isfinite(poll_outage_tolerance)
+            or poll_outage_tolerance < 0
+        ):
+            raise DandeliionInterfaceException("poll_outage_tolerance must be a non-negative number of seconds.")
         self.poll_interval = float(poll_interval)
         self.max_poll_interval = float(max_poll_interval)
         self.max_attempts = max_attempts
+        self.poll_outage_tolerance = float(poll_outage_tolerance)
         self._session = _session or requests.Session()
 
     @staticmethod
@@ -478,6 +531,12 @@ class Simulator:
         except ValueError:
             return None
         return min(max(delay, 0.0), 60.0) if math.isfinite(delay) else None
+
+    @staticmethod
+    def _is_transient(exc: DandeliionAPIException) -> bool:
+        """Return whether an error is a temporary transport or service failure."""
+        # The same conditions _request() retries, judged after its attempts ran out.
+        return exc.code == "transport_error" or exc.status_code in RETRYABLE_STATUSES
 
     @staticmethod
     def _error_payload(response: requests.Response) -> dict[str, Any]:
@@ -699,8 +758,13 @@ class Simulator:
             idempotency_key=key,
             submission=True,
         )
+        # From here on the API has accepted the run and consumed a use. Whatever is
+        # wrong with the response, the error must carry the idempotency key (and the
+        # run ID when the body has one) so the caller can reattach or replay.
+        payload: Any = None
         try:
-            run = _validate_run(response.json(), collection_url=self.api_url)
+            payload = response.json()
+            run = _validate_run(payload, collection_url=self.api_url)
             location = response.headers.get("Location")
             if location:
                 expected_location = run["urls"]["self"]
@@ -710,7 +774,13 @@ class Simulator:
                 ).path.rstrip("/"):
                     raise DandeliionAPIException("The API returned an unexpected Location header.")
         except (TypeError, ValueError, requests.RequestException) as exc:
-            raise DandeliionAPIException("The API returned invalid run JSON.") from exc
+            raise DandeliionAPIException("The API returned invalid run JSON.", idempotency_key=key) from exc
+        except DandeliionAPIException as exc:
+            if exc.idempotency_key is None:
+                exc.idempotency_key = key
+            if exc.run_id is None:
+                exc.run_id = _accepted_run_id(payload)
+            raise
         finally:
             response.close()
 
@@ -724,6 +794,7 @@ class Simulator:
             solution.join()
         return solution
 
+    @_with_run_context
     def _refresh(self, solution: Solution) -> str:
         """Refresh one solution's run metadata and return its status."""
         if not self._online:
@@ -749,6 +820,7 @@ class Simulator:
             return self._refresh(solution)
         return solution._run["status"]
 
+    @_with_run_context
     def _join(self, solution: Solution, timeout: float | None = None) -> None:
         """Poll a run with adaptive backoff until it becomes terminal."""
         if timeout is not None and (
@@ -767,6 +839,8 @@ class Simulator:
         deadline = time.monotonic() + timeout if timeout is not None else None
         delay = self.poll_interval
         previous = solution._run["status"]
+        # Monotonic time at which the current run of failed polls began, if any.
+        outage_started: float | None = None
         while solution._run["status"] not in TERMINAL_STATUSES:
             if deadline is not None:
                 remaining = deadline - time.monotonic()
@@ -779,7 +853,35 @@ class Simulator:
             else:
                 sleep_for = delay
             time.sleep(sleep_for)
-            current = self._refresh(solution)
+            try:
+                current = self._refresh(solution)
+            except DandeliionAPIException as exc:
+                # A wait can last hours while one poll has only a few seconds of
+                # retries. The run keeps executing through a network or API blip, so
+                # keep waiting until the outage has outlasted the tolerance instead of
+                # abandoning the run. Permanent errors (such as 404) still raise at once.
+                if not self._is_transient(exc):
+                    raise
+                # The clock is read only on this failure path, so a healthy wait makes
+                # exactly the same calls as before.
+                now = time.monotonic()
+                first_failure = outage_started is None
+                if outage_started is None:
+                    outage_started = now
+                if now - outage_started >= self.poll_outage_tolerance:
+                    raise
+                if first_failure:
+                    # Say once per outage why the wait is taking longer; never per poll.
+                    logger.warning(
+                        "Status polling for run %s is failing (%s); retrying for up to %.0f seconds.",
+                        solution.run_id,
+                        exc.code or exc.status_code,
+                        self.poll_outage_tolerance,
+                    )
+                # Back off fully while the API is unreachable.
+                delay = self.max_poll_interval
+                continue
+            outage_started = None
             delay = self.poll_interval if current != previous else min(delay * 1.5, self.max_poll_interval)
             previous = current
 
@@ -799,6 +901,7 @@ class Simulator:
                 code="result_not_available",
             )
 
+    @_with_run_context
     def _fetch_fields(self, solution: Solution, fields: list[str]) -> dict[str, np.ndarray]:
         """Stream and parse only the requested result fields."""
         if not self._online:
@@ -830,6 +933,7 @@ class Simulator:
             raise DandeliionAPIException(f"The API omitted selected result fields: {missing}.")
         return found
 
+    @_with_run_context
     def _get_log(self, solution: Solution) -> str:
         """Append incremental log pages and return all cached log text."""
         if not self._online:
@@ -875,6 +979,7 @@ class Simulator:
             if eof or next_offset == previous_offset:
                 return solution._log
 
+    @_with_run_context
     def _cancel(self, solution: Solution) -> str:
         """Request cancellation and cache the validated resulting run state."""
         if not self._online:
@@ -923,6 +1028,7 @@ class Simulator:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
+    @_with_run_context
     def _dump(self, solution: Solution, filepath: str | Path) -> None:
         """Atomically write solution metadata and any available streamed result."""
         target = Path(filepath)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 from copy import deepcopy
 from urllib.parse import urlencode
 
@@ -1209,3 +1210,225 @@ def test_restore_prefers_completion_status_from_run_metadata(tmp_path):
     path = tmp_path / "bundle.json"
     path.write_text(json.dumps(bundle))
     assert Simulator.restore(path).completion_status == "complete"
+
+
+def unavailable():
+    """Return a retryable API error response for outage scenarios."""
+    return FakeResponse(
+        status_code=503,
+        json_data={"error": {"code": "service_unavailable", "message": "try later", "request_id": "request-503"}},
+    )
+
+
+def test_join_keeps_polling_through_a_short_outage(monkeypatch, caplog):
+    """Ride out failed status polls and finish the wait once the API returns."""
+    session = FakeSession(
+        FakeResponse(status_code=202, json_data=run_payload("queued")),
+        # First poll: every attempt fails at the transport level.
+        requests.ConnectionError("down"),
+        requests.ConnectionError("down"),
+        requests.ConnectionError("down"),
+        # Second poll: every attempt gets a retryable HTTP status.
+        unavailable(),
+        unavailable(),
+        unavailable(),
+        # Third poll: the API is back and the run has finished.
+        FakeResponse(status_code=200, json_data=run_payload("succeeded")),
+    )
+    solution = Simulator(API_ROOT, TOKEN, _session=session).submit({}, is_blocking=False)
+    sleeps = []
+    monkeypatch.setattr("dandeliion.client.simulator.time.sleep", sleeps.append)
+    # The clock is read once per failed poll: 12 seconds apart, well inside the tolerance.
+    clock = iter([100.0, 112.0])
+    monkeypatch.setattr("dandeliion.client.simulator.time.monotonic", lambda: next(clock))
+
+    with caplog.at_level(logging.WARNING, logger="dandeliion.client.simulator"):
+        solution.join()
+
+    assert solution.status == "succeeded"
+    # 1.0 is the first poll delay, 0.5 and 1.0 are the per-request retry backoffs,
+    # and each failed poll backs the wait off to max_poll_interval (10.0).
+    assert sleeps == [1.0, 0.5, 1.0, 10.0, 0.5, 1.0, 10.0]
+    # One warning per outage, naming the run but never the token.
+    outage_warnings = [record.getMessage() for record in caplog.records if "is failing" in record.getMessage()]
+    assert len(outage_warnings) == 1
+    assert RUN_ID in outage_warnings[0]
+    assert TOKEN not in caplog.text
+
+
+def test_join_gives_up_once_the_outage_outlasts_the_tolerance(monkeypatch):
+    """Raise the last poll error, naming the run, when the API stays unreachable."""
+    session = FakeSession(
+        FakeResponse(status_code=202, json_data=run_payload("queued")),
+        *[requests.ConnectionError("down")] * 6,
+    )
+    simulator = Simulator(API_ROOT, TOKEN, poll_outage_tolerance=30, _session=session)
+    solution = simulator.submit({}, is_blocking=False, idempotency_key="outage-key-0001")
+    monkeypatch.setattr("dandeliion.client.simulator.time.sleep", lambda _delay: None)
+    # The second failed poll happens exactly when the 30-second tolerance runs out.
+    clock = iter([0.0, 30.0])
+    monkeypatch.setattr("dandeliion.client.simulator.time.monotonic", lambda: next(clock))
+
+    with pytest.raises(DandeliionAPIException) as raised:
+        solution.join()
+
+    assert raised.value.code == "transport_error"
+    # The error carries what is needed to reattach to the still-running simulation.
+    assert raised.value.run_id == RUN_ID
+    assert raised.value.idempotency_key == "outage-key-0001"
+    assert len(session.calls) == 7
+
+
+def test_outage_tolerance_restarts_after_a_successful_poll(monkeypatch):
+    """Measure each outage separately instead of adding unrelated failures together."""
+    session = FakeSession(
+        FakeResponse(status_code=202, json_data=run_payload("queued")),
+        *[requests.ConnectionError("down")] * 3,
+        FakeResponse(status_code=200, json_data=run_payload("running")),
+        *[requests.ConnectionError("down")] * 3,
+        FakeResponse(status_code=200, json_data=run_payload("succeeded")),
+    )
+    simulator = Simulator(API_ROOT, TOKEN, poll_outage_tolerance=30, _session=session)
+    solution = simulator.submit({}, is_blocking=False)
+    monkeypatch.setattr("dandeliion.client.simulator.time.sleep", lambda _delay: None)
+    # The failures are 100 seconds apart, but a successful poll separates them.
+    clock = iter([0.0, 100.0])
+    monkeypatch.setattr("dandeliion.client.simulator.time.monotonic", lambda: next(clock))
+
+    solution.join()
+
+    assert solution.status == "succeeded"
+
+
+def test_join_raises_permanent_poll_errors_immediately(monkeypatch):
+    """Do not wait out an error that retrying cannot fix."""
+    session = FakeSession(
+        FakeResponse(status_code=202, json_data=run_payload("queued")),
+        FakeResponse(
+            status_code=404,
+            json_data={"error": {"code": "not_found", "message": "Run not found.", "request_id": "request-404"}},
+        ),
+    )
+    solution = Simulator(API_ROOT, TOKEN, _session=session).submit({}, is_blocking=False)
+    monkeypatch.setattr("dandeliion.client.simulator.time.sleep", lambda _delay: None)
+
+    with pytest.raises(DandeliionAPIException) as raised:
+        solution.join()
+
+    assert raised.value.status_code == 404
+    assert raised.value.run_id == RUN_ID
+    assert len(session.calls) == 2
+
+
+def test_join_timeout_still_applies_during_an_outage(monkeypatch):
+    """Let the caller's own wait limit end a join even while polls are failing."""
+    session = FakeSession(
+        FakeResponse(status_code=202, json_data=run_payload("queued")),
+        *[requests.ConnectionError("down")] * 3,
+    )
+    solution = Simulator(API_ROOT, TOKEN, _session=session).submit({}, is_blocking=False)
+    monkeypatch.setattr("dandeliion.client.simulator.time.sleep", lambda _delay: None)
+    # Clock reads, in order: deadline, remaining time, start of the outage, remaining time.
+    clock = iter([0.0, 0.0, 2.0, 6.0])
+    monkeypatch.setattr("dandeliion.client.simulator.time.monotonic", lambda: next(clock))
+
+    with pytest.raises(DandeliionTimeoutError) as raised:
+        solution.join(timeout=5)
+
+    assert raised.value.code == "join_timeout"
+    assert raised.value.run_id == RUN_ID
+
+
+def test_blocking_submit_error_names_the_accepted_run():
+    """Keep the handle to an accepted run when a blocking submission cannot be polled."""
+    session = FakeSession(
+        FakeResponse(status_code=202, json_data=run_payload("queued")),
+        FakeResponse(
+            status_code=404,
+            json_data={"error": {"code": "not_found", "message": "Run not found.", "request_id": "request-404"}},
+        ),
+    )
+    simulator = Simulator(API_ROOT, TOKEN, poll_interval=0.001, max_poll_interval=0.001, _session=session)
+
+    # Without the run ID on the error, the only handle to the accepted (and charged)
+    # run would be lost here, because submit() never returns the solution.
+    with pytest.raises(DandeliionAPIException) as raised:
+        simulator.submit({})
+
+    assert raised.value.run_id == RUN_ID
+    assert len(raised.value.idempotency_key) == 36
+
+
+def test_poll_outage_tolerance_is_validated_and_can_be_disabled(monkeypatch):
+    """Validate the outage tolerance and keep zero as the fail-fast setting."""
+    assert Simulator(API_ROOT, TOKEN).poll_outage_tolerance == 300.0
+    for invalid in (-1, float("inf"), float("nan"), True, "5", None):
+        with pytest.raises(DandeliionInterfaceException, match="poll_outage_tolerance"):
+            Simulator(API_ROOT, TOKEN, poll_outage_tolerance=invalid)
+
+    # Zero restores the client 2.0 behaviour: the first failed poll ends the wait.
+    session = FakeSession(
+        FakeResponse(status_code=202, json_data=run_payload("queued")),
+        *[requests.ConnectionError("down")] * 3,
+    )
+    solution = Simulator(API_ROOT, TOKEN, poll_outage_tolerance=0, _session=session).submit({}, is_blocking=False)
+    monkeypatch.setattr("dandeliion.client.simulator.time.sleep", lambda _delay: None)
+    with pytest.raises(DandeliionAPIException) as raised:
+        solution.join()
+    assert raised.value.code == "transport_error"
+    assert len(session.calls) == 4
+
+
+def test_api_errors_for_a_run_carry_its_identifiers():
+    """Attach the run ID and idempotency key to errors from every run operation."""
+    gone = {"error": {"code": "gone", "message": "Run artifacts have expired.", "request_id": "request-410"}}
+    session = FakeSession(
+        FakeResponse(status_code=202, json_data=run_payload("succeeded")),
+        FakeResponse(status_code=410, json_data=gone),
+        FakeResponse(status_code=410, json_data=gone),
+        FakeResponse(
+            status_code=409,
+            json_data={"error": {"code": "run_not_cancellable", "message": "finished", "request_id": "request-409"}},
+        ),
+    )
+    solution = Simulator(API_ROOT, TOKEN, _session=session).submit(
+        {},
+        is_blocking=False,
+        idempotency_key="context-key-01",
+    )
+
+    # Log read, selected-result read and cancellation, in that order.
+    for operation in (lambda: solution.log, lambda: solution["Voltage [V]"], solution.cancel):
+        with pytest.raises(DandeliionAPIException) as raised:
+            operation()
+        assert raised.value.run_id == RUN_ID
+        assert raised.value.idempotency_key == "context-key-01"
+        # The API's own request ID is kept alongside the added context.
+        assert raised.value.request_id in {"request-410", "request-409"}
+
+
+def test_accepted_submission_errors_keep_the_idempotency_key():
+    """Keep the key and run ID when an accepted submission's response is unusable."""
+    # A valid run UUID inside otherwise unusable metadata: both identifiers survive,
+    # including a key the client generated itself.
+    payload = run_payload()
+    payload["backend"] = "batch"
+    with pytest.raises(DandeliionAPIException, match="unsupported backend") as raised:
+        Simulator(
+            API_ROOT,
+            TOKEN,
+            _session=FakeSession(FakeResponse(status_code=202, json_data=payload)),
+        ).submit({}, is_blocking=False)
+    assert len(raised.value.idempotency_key) == 36
+    assert raised.value.run_id == RUN_ID
+
+    # No usable run ID in the body: the key alone still lets the caller replay.
+    for body in (b"not json", b"[]", b'{"id": 5}', b'{"id": "not-a-uuid"}'):
+        with pytest.raises(DandeliionAPIException) as raised:
+            Simulator(
+                API_ROOT,
+                TOKEN,
+                _session=FakeSession(FakeResponse(status_code=202, body=body)),
+            ).submit({}, is_blocking=False, idempotency_key="accepted-key-01")
+        assert raised.value.idempotency_key == "accepted-key-01"
+        assert raised.value.run_id is None
