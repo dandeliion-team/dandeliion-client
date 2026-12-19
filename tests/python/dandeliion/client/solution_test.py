@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import warnings
+from datetime import datetime, timezone
 from unittest import mock
 
 import numpy as np
 import pytest
-from dandeliion.client import DandeliionAPIException
+from dandeliion.client import DandeliionAPIException, DandeliionPartialResultWarning
 from dandeliion.client.solution import InterpolatedArray, Solution
 
 RUN_ID = "7ad965d1-7c66-47eb-b095-25a2c4c52f0f"
@@ -237,3 +239,78 @@ def test_local_result_errors_and_cached_load(tmp_path):
     # Loading a field that is already cached performs no local or remote read.
     solution._fields["Time [s]"] = np.array([0.0])
     solution._load_fields(["Time [s]"])
+
+
+def test_completion_status_reflects_run_state():
+    """Report completion only for succeeded runs and refresh unfinished ones."""
+    simulator = simulator_with_fields()
+    partial = run()
+    partial["artifacts"]["completion_status"] = "partial"
+    assert Solution(simulator, partial).completion_status == "partial"
+
+    # Metadata from an older API or bundle has no status: report it as unknown.
+    assert Solution(simulator, run()).completion_status is None
+
+    # A failed run has no published result, whatever its metadata claims.
+    failed = run("failed")
+    failed["artifacts"]["completion_status"] = "partial"
+    assert Solution(simulator, failed).completion_status is None
+    simulator._get_status.assert_not_called()
+
+    # An unfinished run is refreshed first, exactly as `status` does.
+    simulator._get_status.return_value = "running"
+    running = Solution(simulator, run("running"))
+    assert running.completion_status is None
+    simulator._get_status.assert_called_once_with(running)
+
+
+def test_partial_result_warns_once_on_field_access():
+    """Warn the first time a partial result is read and stay quiet afterwards."""
+    partial = run()
+    partial["artifacts"]["completion_status"] = "partial"
+    solution = Solution(simulator_with_fields(), partial, time_column="Time [s]")
+
+    with pytest.warns(DandeliionPartialResultWarning, match=RUN_ID) as caught:
+        _ = solution["Voltage [V]"]
+    assert len(caught) == 1
+    # The warning must point at the caller's line, not at client internals.
+    assert caught[0].filename == __file__
+
+    # Later reads of the same solution, by any route, do not repeat it.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _ = solution["Voltage [V]"]
+        assert list(solution) == ["Time [s]", "Voltage [V]"]
+        assert len(solution) == 2
+
+
+@pytest.mark.parametrize("completion_status", ["complete", None])
+def test_complete_and_legacy_results_do_not_warn(completion_status):
+    """Leave complete results and results of unknown status free of the warning."""
+    metadata = run()
+    metadata["artifacts"]["completion_status"] = completion_status
+    solution = Solution(simulator_with_fields(), metadata, time_column="Time [s]")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _ = solution["Voltage [V]"]
+        assert len(solution) == 2
+
+
+def test_result_expiry_is_parsed_from_metadata():
+    """Expose artifact expiry as a timezone-aware datetime without a request."""
+    simulator = mock.MagicMock()
+    with_expiry = run()
+    with_expiry["artifacts"]["expires_at"] = "2026-12-21T10:00:00.123456Z"
+    assert Solution(simulator, with_expiry).result_expires_at == datetime(
+        2026, 12, 21, 10, 0, 0, 123456, tzinfo=timezone.utc
+    )
+    assert Solution(simulator, run()).result_expires_at is None
+    # The expiry is read from cached metadata only.
+    assert not simulator.method_calls
+
+    # A malformed or timezone-naive expiry is reported rather than guessed at.
+    for invalid in ("not-a-date", 5, "2026-12-21T10:00:00"):
+        metadata = run()
+        metadata["artifacts"]["expires_at"] = invalid
+        with pytest.raises(DandeliionAPIException, match="artifact expiry"):
+            _ = Solution(simulator, metadata).result_expires_at

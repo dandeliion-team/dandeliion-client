@@ -51,6 +51,9 @@ TOKEN_RE = re.compile(r"^[0-9a-f]{64}$")
 RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 BUNDLE_FORMAT = "dandeliion-client-solution"
 BUNDLE_VERSION = 2
+# Values the model writes to a result Header; used only when recovering the status
+# from a saved bundle, where it cannot be cross-checked against live run metadata.
+COMPLETION_STATUSES = frozenset({"complete", "partial"})
 DEFAULT_LOG_LIMIT = 64 * 1024
 DOWNLOAD_CHUNK_SIZE = 64 * 1024
 MAX_SELECTED_FIELDS = 100
@@ -171,8 +174,16 @@ def _validate_artifacts(value: Any) -> dict[str, Any]:
         raise DandeliionAPIException("The API returned invalid solution field metadata.")
     if len(set(solution_fields)) != len(solution_fields):
         raise DandeliionAPIException("The API returned duplicate solution field metadata.")
+    # API v2 publishes usable early-stopped output as "succeeded" with a "partial"
+    # completion status. Keep it so a partial result is not mistaken for a complete
+    # one. Only the type is checked: a status value added by a later API release must
+    # not break every status poll. Older deployments and bundles omit the field.
+    completion_status = payload.get("completion_status")
+    if completion_status is not None and (not isinstance(completion_status, str) or not completion_status):
+        raise DandeliionAPIException("The API returned invalid completion status metadata.")
     return {
         "available": available,
+        "completion_status": completion_status,
         "result_size": result_size,
         "solution_fields": list(solution_fields),
         "expires_at": _require_optional_string(payload.get("expires_at"), "artifact expiry"),
@@ -266,6 +277,22 @@ def _bundle_has_result(filepath: Path) -> bool:
     except (OSError, ijson.JSONError, UnicodeError, ValueError) as exc:
         raise DandeliionAPIException("The restore file is not valid JSON.") from exc
     raise DandeliionAPIException("The restore bundle does not contain a result member.")
+
+
+def _bundle_header_completion(filepath: Path) -> str | None:
+    """Read the completion status saved in a bundle's result Header, if present."""
+    try:
+        with filepath.open("rb") as handle:
+            for prefix, event, value in ijson.parse(handle, use_float=True):
+                if prefix == "result.Header.Completion status":
+                    return value if event == "string" and value in COMPLETION_STATUSES else None
+                if prefix == "result.Solution":
+                    # API results write the Header before Solution. Stopping here keeps
+                    # restore from scanning every result array of a large bundle.
+                    return None
+    except (OSError, ijson.JSONError, UnicodeError, ValueError) as exc:
+        raise DandeliionAPIException("The restore file is not valid JSON.") from exc
+    return None
 
 
 def _result_array(value: Any, label: str) -> np.ndarray:
@@ -1107,6 +1134,11 @@ class Simulator:
         )
         if has_result and run["status"] != "succeeded":
             raise DandeliionAPIException("The restore bundle contains a result for a run that did not succeed.")
+        if has_result and run["artifacts"]["completion_status"] is None:
+            # Bundles written by client 2.0.0 have no completion status in their run
+            # metadata, but the saved result Header does. Recover it so a partial
+            # result stays detectable offline.
+            run["artifacts"]["completion_status"] = _bundle_header_completion(path)
         solution = Solution(
             sim=sim,
             run=run,

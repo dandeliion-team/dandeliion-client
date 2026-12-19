@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -12,8 +14,11 @@ import ijson
 import numpy as np
 import numpy.typing as npt
 
-from .exceptions import DandeliionAPIException
+from .exceptions import DandeliionAPIException, DandeliionPartialResultWarning
 from .token import TokenValidation
+
+# Shared by every check that decides whether cached run metadata can still change.
+_TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled", "timed_out"})
 
 
 class Simulator(Protocol):
@@ -148,6 +153,8 @@ class Solution(Mapping[str, np.ndarray]):
         self._local_result = local_result
         self._time_column = time_column
         self._fields: dict[str, np.ndarray] = {}
+        # The partial-result warning is raised once per solution, not on every access.
+        self._partial_warned = False
 
     @property
     def run_id(self) -> str:
@@ -163,9 +170,25 @@ class Solution(Mapping[str, np.ndarray]):
         """Replace cached run metadata with a newly validated snapshot."""
         self._run = run
 
+    def _warn_if_partial(self) -> None:
+        """Warn once that a succeeded run published only part of the simulation."""
+        if self._partial_warned or self._run["artifacts"].get("completion_status") != "partial":
+            return
+        self._partial_warned = True
+        # The run is reported as "succeeded", so without this a result that stops
+        # early is indistinguishable from a complete one. stacklevel=4 points the
+        # warning at the caller's line (caller -> mapping method -> field check).
+        warnings.warn(
+            f"Run {self.run_id} succeeded with a partial result: the solver stopped before the "
+            "experiment finished. Check solution.completion_status, the final 'Time [s]' value "
+            "and solution.log before treating it as a complete simulation.",
+            DandeliionPartialResultWarning,
+            stacklevel=4,
+        )
+
     def _available_fields(self) -> list[str]:
         """Return result field names after confirming the run succeeded."""
-        if self._run["status"] not in {"succeeded", "failed", "cancelled", "timed_out"}:
+        if self._run["status"] not in _TERMINAL_STATUSES:
             self._sim._get_status(self)
         if self._run["status"] != "succeeded":
             message = self._run.get("error_message") or "Solution not ready."
@@ -176,6 +199,9 @@ class Solution(Mapping[str, np.ndarray]):
         fields = self._run["artifacts"]["solution_fields"]
         if not isinstance(fields, list):
             raise DandeliionAPIException("Run metadata contains invalid solution fields.")
+        # Every field, key and length access passes through here, so this is the one
+        # place that guarantees the user is told before reading a partial result.
+        self._warn_if_partial()
         return fields
 
     def _read_local_fields(self, fields: list[str]) -> dict[str, np.ndarray]:
@@ -278,6 +304,54 @@ class Solution(Mapping[str, np.ndarray]):
         solutions return the text stored in their restore bundle.
         """
         return self._sim._get_log(self)
+
+    @property
+    def completion_status(self) -> str | None:
+        """Return whether the published result covers the whole simulation.
+
+        API v2 reports a solver that stopped early as ``succeeded`` when its
+        saved samples are usable, so check this before treating a result as
+        the complete experiment. Non-terminal runs are refreshed first.
+
+        Returns:
+            ``"complete"``, ``"partial"``, or ``None`` when the run has no
+            published result or the status is unknown (for example an older
+            bundle without completion metadata).
+
+        """
+        # Refresh like `status` does, so the answer is not a stale "no result yet".
+        if self._run["status"] not in _TERMINAL_STATUSES:
+            self._sim._get_status(self)
+        if self._run["status"] != "succeeded":
+            return None
+        return self._run["artifacts"].get("completion_status")
+
+    @property
+    def result_expires_at(self) -> datetime | None:
+        """Return when the API will stop serving this run's result and log.
+
+        The value comes from the cached run metadata and needs no request.
+        Save a bundle with :meth:`dump` before this time for long-term access.
+
+        Returns:
+            A timezone-aware expiry, or ``None`` while the run is unfinished
+            or when no expiry is recorded.
+
+        Raises:
+            DandeliionAPIException: If the recorded expiry is malformed.
+
+        """
+        value = self._run["artifacts"].get("expires_at")
+        if value is None:
+            return None
+        try:
+            # Python 3.10's fromisoformat() does not accept the "Z" suffix the API uses.
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except (AttributeError, ValueError) as exc:
+            raise DandeliionAPIException("Run metadata contains an invalid artifact expiry.") from exc
+        if parsed.tzinfo is None:
+            raise DandeliionAPIException("Run metadata contains a timezone-naive artifact expiry.")
+        return parsed
 
     @property
     def token_validation(self) -> TokenValidation | None:

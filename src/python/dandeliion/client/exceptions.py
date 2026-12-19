@@ -64,3 +64,9 @@ class DandeliionTokenValidationError(DandeliionAPIException):
 
 class DandeliionTimeoutError(DandeliionAPIException):
     """Raised when a caller-defined overall wait timeout expires."""
+
+
+# A warning rather than an error: a partial result is still usable output, but API v2
+# reports it as "succeeded", so users must be told it is not the whole experiment.
+class DandeliionPartialResultWarning(UserWarning):
+    """Warn that a succeeded run published only part of the requested simulation."""

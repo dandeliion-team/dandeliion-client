@@ -10,6 +10,7 @@ from pathlib import Path
 from .exceptions import (
     DandeliionAPIException,
     DandeliionInterfaceException,
+    DandeliionPartialResultWarning,
     DandeliionTimeoutError,
     DandeliionTokenValidationError,
 )
@@ -32,9 +33,11 @@ except ModuleNotFoundError:
 import numpy as np
 from bpx import BPX, parse_bpx_file, parse_bpx_obj
 
+# DandeliionPartialResultWarning is exported so callers can filter or escalate it by class.
 __all__ = [
     "DandeliionAPIException",
     "DandeliionInterfaceException",
+    "DandeliionPartialResultWarning",
     "DandeliionTimeoutError",
     "DandeliionTokenValidationError",
     "Simulator",

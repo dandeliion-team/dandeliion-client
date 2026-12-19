@@ -13,6 +13,7 @@ import requests
 from dandeliion.client import (
     DandeliionAPIException,
     DandeliionInterfaceException,
+    DandeliionPartialResultWarning,
     DandeliionTimeoutError,
     DandeliionTokenValidationError,
     Simulator,
@@ -1102,3 +1103,109 @@ def test_restore_bundle_metadata_validation(tmp_path):
     # Missing paths fail as interface errors before bundle parsing begins.
     with pytest.raises(DandeliionInterfaceException, match="does not exist"):
         Simulator.restore(tmp_path / "absent.json")
+
+
+@pytest.mark.parametrize("value", ["complete", "partial", None, "status-from-a-later-api"])
+def test_completion_status_metadata_is_kept(value):
+    """Carry the API's completion status into validated run metadata."""
+    payload = run_payload("succeeded")
+    payload["artifacts"]["completion_status"] = value
+    # An unrecognised string is kept as-is: only the type is part of the contract.
+    assert _validate_run(payload, collection_url=RUNS_URL)["artifacts"]["completion_status"] == value
+
+
+def test_completion_status_metadata_edges():
+    """Default a missing completion status and reject a non-string one."""
+    # Older API deployments and client 2.0.0 bundles do not send the field at all.
+    assert _validate_run(run_payload("succeeded"), collection_url=RUNS_URL)["artifacts"]["completion_status"] is None
+
+    for invalid in (1, "", True, ["partial"]):
+        payload = run_payload("succeeded")
+        payload["artifacts"]["completion_status"] = invalid
+        with pytest.raises(DandeliionAPIException, match="completion status"):
+            _validate_run(payload, collection_url=RUNS_URL)
+
+
+def test_partial_completion_status_survives_dump_and_restore(tmp_path):
+    """Persist a partial completion status and warn when its fields are read offline."""
+    # A real full result carries the model Header alongside Solution.
+    result = b'{"Header":{"Completion status":"partial"},"Solution":{"Time [s]":[0,1],"Voltage [V]":[4.2,4.1]}}'
+    run = run_payload("succeeded", result_size=len(result))
+    run["artifacts"]["completion_status"] = "partial"
+    session = FakeSession(
+        FakeResponse(status_code=202, json_data=run),
+        FakeResponse(
+            status_code=200,
+            json_data={"offset": 0, "next_offset": 0, "eof": True, "text": ""},
+        ),
+        FakeResponse(
+            status_code=200,
+            body=result,
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(len(result)),
+            },
+        ),
+    )
+    solution = Simulator(API_ROOT, TOKEN, _session=session).submit({}, is_blocking=False)
+    assert solution.completion_status == "partial"
+    target = tmp_path / "partial.json"
+
+    solution.dump(target)
+
+    # The status travels in the existing run metadata, so the bundle stays version 2.
+    payload = json.loads(target.read_text())
+    assert payload["format_version"] == 2
+    assert payload["run"]["artifacts"]["completion_status"] == "partial"
+    restored = Simulator.restore(target)
+    assert restored.completion_status == "partial"
+    with pytest.warns(DandeliionPartialResultWarning, match="partial result"):
+        np.testing.assert_allclose(restored["Voltage [V]"], [4.2, 4.1])
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        ({"Header": {"Completion status": "partial"}, "Solution": {"Time [s]": [0]}}, "partial"),
+        ({"Header": {"Completion status": "complete"}, "Solution": {"Time [s]": [0]}}, "complete"),
+        ({"Header": {"Completion status": "unexpected"}, "Solution": {"Time [s]": [0]}}, None),
+        ({"Header": {"Completion status": 1}, "Solution": {"Time [s]": [0]}}, None),
+        ({"Header": {"Title": "legacy model output"}, "Solution": {"Time [s]": [0]}}, None),
+        ({"Solution": {"Time [s]": [0]}}, None),
+        ({"Solution": {"Time [s]": [0]}, "Header": {"Completion status": "partial"}}, None),
+    ],
+)
+def test_restore_recovers_completion_status_from_saved_header(tmp_path, result, expected):
+    """Recover completion status from the result Header of a client 2.0.0 bundle."""
+    # Client 2.0.0 wrote no completion status into the bundle's run metadata.
+    bundle = {
+        "format": "dandeliion-client-solution",
+        "format_version": 2,
+        "run": {key: value for key, value in run_payload("succeeded").items() if key != "urls"},
+        "client": {"idempotency_key": None, "log_offset": 0},
+        "log": "",
+        "result": result,
+    }
+    path = tmp_path / "client-2.0.0-bundle.json"
+    path.write_text(json.dumps(bundle))
+
+    # Only a recognised value in a Header that precedes Solution is trusted; the
+    # scan stops at Solution so a large result is never read just for this.
+    assert Simulator.restore(path).completion_status == expected
+
+
+def test_restore_prefers_completion_status_from_run_metadata(tmp_path):
+    """Keep the status recorded in run metadata over the saved result Header."""
+    run = {key: value for key, value in run_payload("succeeded").items() if key != "urls"}
+    run["artifacts"]["completion_status"] = "complete"
+    bundle = {
+        "format": "dandeliion-client-solution",
+        "format_version": 2,
+        "run": run,
+        "client": {"idempotency_key": None, "log_offset": 0},
+        "log": "",
+        "result": {"Header": {"Completion status": "partial"}, "Solution": {"Time [s]": [0]}},
+    }
+    path = tmp_path / "bundle.json"
+    path.write_text(json.dumps(bundle))
+    assert Simulator.restore(path).completion_status == "complete"
