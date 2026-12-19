@@ -14,10 +14,10 @@ import shutil
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Concatenate, ParamSpec, TypeVar
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
 
 import ijson
 import numpy as np
@@ -193,6 +193,29 @@ def _validated_urls(value: Any, collection_url: str, run_id: str) -> dict[str, s
             raise DandeliionAPIException(f"The API returned an unexpected {name} URL.")
         validated[name] = expected_url
     return validated
+
+
+def _next_cursor(value: Any, collection_url: str) -> str | None:
+    """Extract the pagination cursor from a run-list ``next`` link."""
+    if value is None:
+        return None
+    link = _require_string(value, "run list 'next' link", allow_empty=False)
+    collection = urlparse(collection_url)
+    resolved = urljoin(f"{collection.scheme}://{collection.netloc}/", link)
+    parsed = urlparse(resolved)
+    # The link is server-provided, so it gets the same checks as run links and is
+    # never requested as given: only its opaque cursor is reused, against the
+    # trusted collection URL. That keeps the token on the configured origin.
+    if parsed.username or parsed.password or parsed.fragment:
+        raise DandeliionAPIException("The API returned an unsafe pagination link.")
+    if _origin(resolved) != _origin(collection_url):
+        raise DandeliionAPIException("The API returned a cross-origin pagination link.")
+    if parsed.path.rstrip("/") != collection.path.rstrip("/"):
+        raise DandeliionAPIException("The API returned an unexpected pagination link.")
+    cursors = parse_qs(parsed.query, keep_blank_values=True).get("cursor", [])
+    if len(cursors) != 1 or not cursors[0]:
+        raise DandeliionAPIException("The API returned a pagination link without exactly one cursor.")
+    return cursors[0]
 
 
 def _validate_artifacts(value: Any) -> dict[str, Any]:
@@ -793,6 +816,119 @@ class Simulator:
         if is_blocking:
             solution.join()
         return solution
+
+    def list_runs(self, *, limit: int | None = None) -> Iterator[Solution]:
+        """Iterate over the runs owned by this simulator's token, newest first.
+
+        Runs are fetched page by page as the iterator is consumed. Each item
+        is a :class:`Solution` attached to its run, exactly as if it had been
+        returned by :meth:`submit`, except that its idempotency key is not
+        known. Listing consumes no token use.
+
+        Args:
+            limit: Maximum number of runs to return. ``None`` iterates over
+                every run whose metadata the API still retains.
+
+        Returns:
+            An iterator of solutions in the API's newest-first order.
+
+        Raises:
+            DandeliionInterfaceException: If ``limit`` is invalid.
+            DandeliionAPIException: If the simulator is offline, or when a
+                page cannot be retrieved or validated while iterating.
+
+        """
+        # Validate here rather than in the generator, so a bad call fails where it
+        # is made instead of on the first iteration.
+        if not self._online:
+            raise DandeliionAPIException("Cannot list runs through an offline Simulator. Provide api_url and api_key.")
+        if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or limit < 1):
+            raise DandeliionInterfaceException("limit must be a positive integer or None.")
+        return self._iter_runs(limit)
+
+    def _iter_runs(self, limit: int | None) -> Iterator[Solution]:
+        """Yield validated runs from successive cursor-paginated list pages."""
+        assert self.api_url is not None
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        yielded = 0
+        while True:
+            response = self._request(
+                "GET",
+                self.api_url,
+                expected_status={200},
+                params=[("cursor", cursor)] if cursor is not None else None,
+            )
+            try:
+                payload = _require_mapping(response.json(), "run list")
+            except (TypeError, ValueError, requests.RequestException) as exc:
+                raise DandeliionAPIException("The API returned invalid run list JSON.") from exc
+            finally:
+                response.close()
+            results = payload.get("results")
+            if not isinstance(results, list):
+                raise DandeliionAPIException("The API returned an invalid run list.")
+            for item in results:
+                # Listed runs get the same full validation as a submitted run,
+                # including their links, before a Solution is built from them.
+                run = _validate_run(item, collection_url=self.api_url)
+                yield Solution(sim=self, run=run, time_column="Time [s]")
+                yielded += 1
+                if limit is not None and yielded >= limit:
+                    return
+            cursor = _next_cursor(payload.get("next"), self.api_url)
+            if cursor is None:
+                return
+            # A cursor that comes back again would page forever; stop instead.
+            if cursor in seen_cursors:
+                raise DandeliionAPIException("The API returned a repeating pagination cursor.")
+            seen_cursors.add(cursor)
+
+    def attach(self, run_id: str | uuid.UUID) -> Solution:
+        """Return a solution for an existing run owned by this simulator's token.
+
+        Use this to pick up a run without a saved bundle, for example after
+        an error that carries ``run_id``, or in a new session. The API answers
+        "not found" both for unknown runs and for runs submitted with a
+        different token. Attaching consumes no token use.
+
+        Args:
+            run_id: UUID of the run, as a string or :class:`uuid.UUID`.
+
+        Returns:
+            A solution attached to the run. Its idempotency key is not known.
+
+        Raises:
+            DandeliionInterfaceException: If ``run_id`` is not a UUID.
+            DandeliionAPIException: If the simulator is offline, the run is
+                not found, or its metadata cannot be validated.
+
+        """
+        if not self._online:
+            raise DandeliionAPIException(
+                "Cannot attach to a run through an offline Simulator. Provide api_url and api_key."
+            )
+        try:
+            # Canonicalising locally means only a well-formed UUID is ever placed in
+            # the request path, and the response can be checked against it.
+            canonical = str(uuid.UUID(str(run_id)))
+        except ValueError as exc:
+            raise DandeliionInterfaceException("run_id must be a run UUID.") from exc
+        assert self.api_url is not None
+        try:
+            response = self._request("GET", f"{self.api_url}/{canonical}", expected_status={200})
+            try:
+                run = _validate_run(response.json(), collection_url=self.api_url, expected_id=canonical)
+            except (TypeError, ValueError, requests.RequestException) as exc:
+                raise DandeliionAPIException("The API returned invalid run JSON.") from exc
+            finally:
+                response.close()
+        except DandeliionAPIException as exc:
+            # Name the run in the error, as errors for an attached run do.
+            if exc.run_id is None:
+                exc.run_id = canonical
+            raise
+        return Solution(sim=self, run=run, time_column="Time [s]")
 
     @_with_run_context
     def _refresh(self, solution: Solution) -> str:

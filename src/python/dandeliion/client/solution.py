@@ -285,6 +285,13 @@ class Solution(Mapping[str, np.ndarray]):
             return np.array(values, copy=True)
         return np.array(self._fields[key], copy=True)
 
+    def __repr__(self) -> str:
+        """Return the run ID and last-seen state without contacting the API."""
+        # Solutions are now also produced in bulk by Simulator.list_runs(), where the
+        # default object repr says nothing useful. The cached status is shown as-is:
+        # a repr must not make a request or raise for an unfinished or offline run.
+        return f"Solution(run_id={self.run_id!r}, status={self._run['status']!r})"
+
     def __len__(self) -> int:
         """Return the number of fields advertised by the succeeded run."""
         return len(self._available_fields())

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import uuid
 from copy import deepcopy
 from urllib.parse import urlencode
 
@@ -1432,3 +1433,203 @@ def test_accepted_submission_errors_keep_the_idempotency_key():
             ).submit({}, is_blocking=False, idempotency_key="accepted-key-01")
         assert raised.value.idempotency_key == "accepted-key-01"
         assert raised.value.run_id is None
+
+
+SECOND_RUN_ID = "496a9ac5-a684-4eab-84b2-53626fd57655"
+
+
+def other_run_payload(run_id, status="succeeded"):
+    """Build a complete run payload, links included, for a different run ID."""
+    return json.loads(json.dumps(run_payload(status)).replace(RUN_ID, run_id))
+
+
+def list_page(runs, next_link=None):
+    """Return a run-list response in the API's cursor-pagination shape."""
+    return FakeResponse(status_code=200, json_data={"next": next_link, "previous": None, "results": runs})
+
+
+def test_list_runs_follows_cursor_pagination():
+    """Page through the token's runs using only the cursor from each next link."""
+    third_run_id = "0b3f6f0e-6f0b-4d5e-9d57-3f1c2a9f4a10"
+    session = FakeSession(
+        # The API sends an absolute, URL-encoded next link...
+        list_page([run_payload("succeeded")], next_link=f"{RUNS_URL}?cursor=cD0yMDI2%3D"),
+        # ...and a relative one is resolved against the configured origin.
+        list_page([other_run_payload(SECOND_RUN_ID, "queued")], next_link="/api/v2/runs?cursor=page-3"),
+        list_page([other_run_payload(third_run_id, "failed")]),
+    )
+    simulator = Simulator(API_ROOT, TOKEN, _session=session)
+
+    iterator = simulator.list_runs()
+    # Pages are fetched lazily, as the iterator is consumed.
+    assert not session.calls
+    runs = list(iterator)
+
+    assert [run.run_id for run in runs] == [RUN_ID, SECOND_RUN_ID, third_run_id]
+    # The API does not return idempotency keys, so listed runs have none.
+    assert [run.idempotency_key for run in runs] == [None, None, None]
+    # Every page comes from the trusted collection URL; only the decoded cursor is reused.
+    assert [call[0:2] for call in session.calls] == [("GET", RUNS_URL)] * 3
+    assert session.calls[0][2]["params"] is None
+    assert session.calls[1][2]["params"] == [("cursor", "cD0yMDI2=")]
+    assert session.calls[2][2]["params"] == [("cursor", "page-3")]
+    assert session.calls[1][2]["headers"]["Authorization"] == f"Token {TOKEN}"
+    # Listed runs are ordinary solutions; describing one needs no further request.
+    assert repr(runs[0]) == f"Solution(run_id='{RUN_ID}', status='succeeded')"
+    assert len(session.calls) == 3
+
+
+def test_list_runs_limit_and_empty_list():
+    """Stop at the requested number of runs and handle a token without runs."""
+    session = FakeSession(
+        list_page(
+            [run_payload("succeeded"), other_run_payload(SECOND_RUN_ID)],
+            next_link=f"{RUNS_URL}?cursor=next-page",
+        )
+    )
+    runs = list(Simulator(API_ROOT, TOKEN, _session=session).list_runs(limit=1))
+    assert [run.run_id for run in runs] == [RUN_ID]
+    # The limit was reached on the first page, so the next page is never requested.
+    assert len(session.calls) == 1
+
+    assert list(Simulator(API_ROOT, TOKEN, _session=FakeSession(list_page([]))).list_runs()) == []
+
+
+@pytest.mark.parametrize(
+    ("next_link", "message"),
+    [
+        ("https://attacker.example/api/v2/runs?cursor=abc", "cross-origin"),
+        (f"{API_ROOT}/api/v2/other?cursor=abc", "unexpected pagination"),
+        ("https://user:pass@api.example/api/v2/runs?cursor=abc", "unsafe"),
+        (RUNS_URL, "exactly one cursor"),
+        (f"{RUNS_URL}?cursor=a&cursor=b", "exactly one cursor"),
+        (f"{RUNS_URL}?cursor=", "exactly one cursor"),
+        (5, "next"),
+    ],
+)
+def test_list_runs_rejects_untrusted_pagination_links(next_link, message):
+    """Refuse a next link that leaves the configured origin, path or cursor contract."""
+    session = FakeSession(list_page([run_payload("succeeded")], next_link=next_link))
+    iterator = Simulator(API_ROOT, TOKEN, _session=session).list_runs()
+    # The first page is valid; the problem only appears when the next one is needed.
+    assert next(iterator).run_id == RUN_ID
+    with pytest.raises(DandeliionAPIException, match=message):
+        next(iterator)
+    # The token was never sent to the rejected link.
+    assert len(session.calls) == 1
+
+
+def test_list_runs_rejects_repeating_cursors_and_malformed_pages():
+    """Stop on a pagination loop and on list responses that are not a run list."""
+    looping = FakeSession(
+        list_page([run_payload("succeeded")], next_link=f"{RUNS_URL}?cursor=same"),
+        list_page([other_run_payload(SECOND_RUN_ID)], next_link=f"{RUNS_URL}?cursor=same"),
+    )
+    with pytest.raises(DandeliionAPIException, match="repeating"):
+        list(Simulator(API_ROOT, TOKEN, _session=looping).list_runs())
+    assert len(looping.calls) == 2
+
+    # Each malformed page shape is reported as an API error, not a raw parser error.
+    invalid_run = run_payload("succeeded")
+    invalid_run["status"] = "success"
+    cases = [
+        (FakeResponse(status_code=200, body=b"not json"), "invalid run list JSON"),
+        (FakeResponse(status_code=200, json_data=["not", "an", "object"]), "run list"),
+        (FakeResponse(status_code=200, json_data={"next": None, "results": "none"}), "invalid run list"),
+        (list_page([invalid_run]), "unsupported run status"),
+    ]
+    for response, message in cases:
+        with pytest.raises(DandeliionAPIException, match=message):
+            list(Simulator(API_ROOT, TOKEN, _session=FakeSession(response)).list_runs())
+
+
+def test_list_runs_validates_arguments_before_iterating():
+    """Reject a bad limit or an offline simulator at the call, not on first use."""
+    simulator = Simulator(API_ROOT, TOKEN, _session=FakeSession())
+    for invalid in (0, -1, True, 1.5, "10"):
+        with pytest.raises(DandeliionInterfaceException, match="limit"):
+            simulator.list_runs(limit=invalid)
+    with pytest.raises(DandeliionAPIException, match="offline"):
+        Simulator(None, None).list_runs()
+
+
+def test_attach_returns_a_live_solution_for_an_existing_run():
+    """Attach to a run by ID and use the result like a submitted solution."""
+    session = FakeSession(
+        FakeResponse(status_code=200, json_data=run_payload("running")),
+        FakeResponse(status_code=200, json_data=run_payload("succeeded")),
+        FakeResponse(status_code=200, json_data=run_payload("succeeded")),
+    )
+    simulator = Simulator(API_ROOT, TOKEN, _session=session)
+
+    # The ID is canonicalised locally, so letter case does not matter.
+    solution = simulator.attach(RUN_ID.upper())
+
+    assert solution.run_id == RUN_ID
+    assert solution.idempotency_key is None
+    assert session.calls[0][0:2] == ("GET", f"{RUNS_URL}/{RUN_ID}")
+    # The attached solution is live: reading its status refreshes the unfinished run.
+    assert solution.status == "succeeded"
+    assert session.calls[1][0:2] == ("GET", f"{RUNS_URL}/{RUN_ID}")
+    # A uuid.UUID object is accepted as well as a string.
+    assert simulator.attach(uuid.UUID(RUN_ID)).run_id == RUN_ID
+
+
+def test_attach_rejects_bad_ids_and_reports_the_run_on_errors():
+    """Validate the run ID locally and name the run when the API cannot return it."""
+    session = FakeSession()
+    simulator = Simulator(API_ROOT, TOKEN, _session=session)
+    for invalid in ("not-a-uuid", "", None, 5):
+        with pytest.raises(DandeliionInterfaceException, match="run UUID"):
+            simulator.attach(invalid)
+    # Nothing was sent for an ID that is not a UUID.
+    assert not session.calls
+    with pytest.raises(DandeliionAPIException, match="offline"):
+        Simulator(None, None).attach(RUN_ID)
+
+    # Unknown runs and runs owned by another token both come back as 404.
+    not_found = FakeResponse(
+        status_code=404,
+        json_data={"error": {"code": "not_found", "message": "Run not found.", "request_id": "request-404"}},
+    )
+    with pytest.raises(DandeliionAPIException) as raised:
+        Simulator(API_ROOT, TOKEN, _session=FakeSession(not_found)).attach(RUN_ID)
+    assert raised.value.status_code == 404
+    assert raised.value.run_id == RUN_ID
+
+    # A response describing a different run is never accepted in its place.
+    wrong_run = FakeResponse(status_code=200, json_data=other_run_payload(SECOND_RUN_ID))
+    with pytest.raises(DandeliionAPIException, match="was requested") as raised:
+        Simulator(API_ROOT, TOKEN, _session=FakeSession(wrong_run)).attach(RUN_ID)
+    assert raised.value.run_id == RUN_ID
+
+    with pytest.raises(DandeliionAPIException, match="invalid run JSON") as raised:
+        Simulator(
+            API_ROOT,
+            TOKEN,
+            _session=FakeSession(FakeResponse(status_code=200, body=b"not json")),
+        ).attach(RUN_ID)
+    assert raised.value.run_id == RUN_ID
+
+
+def test_lost_blocking_submission_can_be_reattached(monkeypatch):
+    """Recover an accepted run from the error raised by a failed blocking submission."""
+    session = FakeSession(
+        FakeResponse(status_code=202, json_data=run_payload("queued")),
+        # The wait fails for longer than this simulator tolerates...
+        *[requests.ConnectionError("down")] * 3,
+        # ...but the run is still there when the caller reattaches and waits again.
+        FakeResponse(status_code=200, json_data=run_payload("running")),
+        FakeResponse(status_code=200, json_data=run_payload("succeeded")),
+    )
+    simulator = Simulator(API_ROOT, TOKEN, poll_outage_tolerance=0, _session=session)
+    monkeypatch.setattr("dandeliion.client.simulator.time.sleep", lambda _delay: None)
+
+    with pytest.raises(DandeliionAPIException) as raised:
+        simulator.submit({})
+
+    solution = simulator.attach(raised.value.run_id)
+    solution.join()
+    assert solution.status == "succeeded"
+    # One submission only: recovering the run did not resubmit or consume another use.
+    assert [call[0] for call in session.calls].count("POST") == 1

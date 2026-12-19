@@ -326,3 +326,11 @@ def test_solution_errors_name_the_run():
         _ = solution["Voltage [V]"]
     assert raised.value.run_id == RUN_ID
     assert raised.value.idempotency_key == "request-0001"
+
+
+def test_repr_shows_cached_state_without_requests():
+    """Describe a solution from cached metadata, even for an unfinished run."""
+    simulator = mock.MagicMock()
+    assert repr(Solution(simulator, run("running"))) == f"Solution(run_id='{RUN_ID}', status='running')"
+    # A repr must never trigger a status refresh or a result download.
+    assert not simulator.method_calls
