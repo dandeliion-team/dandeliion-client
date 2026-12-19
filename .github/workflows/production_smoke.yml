@@ -32,8 +32,10 @@ jobs:
       - name: Consume one use and exercise API v2
         env:
           DANDELIION_API_TOKEN: ${{ secrets.DANDELIION_API_TOKEN }}
+        # The example BPX files moved to examples/BPX/, which left this step pointing
+        # at a missing file. workflow_test.py now checks that the paths below exist.
         run: >-
           python scripts/production_smoke.py
-          examples/AE_gen1_BPX.json
+          examples/BPX/AE_gen1_BPX.json
           --confirm-consume-use
           --output "${{ runner.temp }}/solution-v2.json"
