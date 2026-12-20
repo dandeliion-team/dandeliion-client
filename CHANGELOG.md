@@ -36,6 +36,8 @@ All notable changes to this project will be documented in this file.
 - Drive cycles built from integer NumPy arrays are no longer rejected as
   invalid JSON
 - Errors raised after an accepted submission keep its idempotency key
+- A restored solution no longer returns another run's data when its bundle
+  file is replaced after `restore()`; reading a field then raises an error
 - The production smoke workflow points at the moved example BPX file
 - The power drive-cycle example in the README no longer raises `TypeError`
 - `Experiment` is listed among the package's public names

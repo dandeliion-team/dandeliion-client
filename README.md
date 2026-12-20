@@ -552,6 +552,11 @@ still reported as partial. Saving a solution restored from a complete bundle
 copies that bundle locally. The client checks the run ID, metadata and result
 structure before replacing the destination.
 
+Because fields are read from the bundle on demand, keep the file in place
+while its restored solution is in use. If the file is replaced by another
+run's bundle, reading a field that is not yet in memory raises an error
+instead of returning that run's data. Restore the solution again to continue.
+
 ## Migrating from client 1.x
 
 - Change the configured URL from `https://api.dandeliion.com/v1` to

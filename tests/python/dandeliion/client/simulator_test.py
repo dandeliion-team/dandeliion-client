@@ -2025,3 +2025,43 @@ def test_restored_bundle_copy_rejects_changed_source(tmp_path, damage):
         assert source.read_bytes() == changed
         assert set(tmp_path.iterdir()) == {source, target}
     assert not session.calls
+
+
+@pytest.mark.parametrize("online", [False, True])
+def test_restored_solution_does_not_read_another_runs_bundle(tmp_path, online):
+    """Raise instead of returning another run's data when the bundle path is reused."""
+    path = tmp_path / "latest.json"
+    bundle = {
+        "format": "dandeliion-client-solution",
+        "format_version": 2,
+        "run": {key: value for key, value in run_payload("succeeded").items() if key != "urls"},
+        "client": {"idempotency_key": "restore-key-001", "log_offset": 0},
+        "log": "",
+        "result": {"Solution": {"Time [s]": [0], "Voltage [V]": [4.2]}},
+    }
+    path.write_text(json.dumps(bundle))
+    credentials = {"api_url": API_ROOT, "api_key": TOKEN} if online else {}
+    restored = Simulator.restore(path, **credentials)
+    session = FakeSession()
+    restored._sim._session = session
+    # Fields are read on demand: this one is parsed from the file now and cached.
+    assert restored["Time [s]"].tolist() == [0]
+
+    # The next run is saved under the same file name while the solution is in use.
+    other = deepcopy(bundle)
+    other["run"]["id"] = str(uuid.uuid4())
+    other["result"]["Solution"]["Voltage [V]"] = [3.0]
+    path.write_text(json.dumps(other))
+
+    with pytest.raises(DandeliionAPIException, match="no longer holds this run") as raised:
+        _ = restored["Voltage [V]"]
+    assert raised.value.run_id == RUN_ID
+    assert raised.value.idempotency_key == "restore-key-001"
+    # The data already in memory is untouched, and nothing is fetched to replace the file.
+    assert restored["Time [s]"].tolist() == [0]
+    assert not session.calls
+
+    # Restoring again gives a solution for the run that the file holds now.
+    replaced = Simulator.restore(path)
+    assert replaced.run_id == other["run"]["id"]
+    assert replaced["Voltage [V]"].tolist() == [3.0]

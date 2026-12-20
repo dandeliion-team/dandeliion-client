@@ -4,11 +4,12 @@
 
 from __future__ import annotations
 
+import uuid
 import warnings
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import IO, Any, Protocol
 
 import ijson
 import numpy as np
@@ -19,6 +20,20 @@ from .token import TokenValidation
 
 # Shared by every check that decides whether cached run metadata can still change.
 _TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled", "timed_out"})
+
+
+def _bundle_run_id(handle: IO[bytes]) -> str | None:
+    """Return the canonical run UUID stored in an open bundle, if it has a valid one."""
+    try:
+        value = next(ijson.items(handle, "run.id", use_float=True))
+    except StopIteration:
+        return None
+    try:
+        # Compared in the canonical form restore() keeps, so a bundle whose ID is
+        # merely written differently (upper case, say) is still recognised.
+        return str(uuid.UUID(value))
+    except (ValueError, AttributeError, TypeError):
+        return None
 
 
 class Simulator(Protocol):
@@ -226,6 +241,17 @@ class Solution(Mapping[str, np.ndarray]):
         found: dict[str, np.ndarray] = {}
         try:
             with self._bundle_path.open("rb") as handle:
+                # The arrays are read from this file on demand, possibly long after
+                # restore(). If the path has since been reused for another run's
+                # bundle, reading on would return that run's data under this run's ID.
+                # The check uses the handle the arrays are then read from, so both see
+                # the same file even if the path is replaced in between.
+                if _bundle_run_id(handle) != self.run_id:
+                    raise self._error(
+                        "The restore bundle file no longer holds this run. "
+                        "It was replaced after the solution was restored."
+                    )
+                handle.seek(0)
                 for key, value in ijson.kvitems(
                     handle,
                     "result.Solution",

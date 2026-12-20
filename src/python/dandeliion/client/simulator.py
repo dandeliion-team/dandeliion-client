@@ -1465,6 +1465,10 @@ class Simulator:
         are supplied explicitly; persisted data never selects the destination
         to which a credential is sent.
 
+        Result fields are read from ``filepath`` on demand, so the file must
+        stay in place while the solution is in use. Reading a field raises an
+        error if the file has since been replaced by another run's bundle.
+
         Args:
             filepath: Path to a client 2.0 solution bundle.
             api_key: API token used to reconnect an incomplete bundle. Must be

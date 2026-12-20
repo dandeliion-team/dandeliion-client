@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import warnings
 from datetime import datetime, timezone
 from unittest import mock
@@ -223,9 +224,10 @@ def test_local_result_errors_and_cached_load(tmp_path):
     with pytest.raises(DandeliionAPIException, match="invalid solution data"):
         _ = solution["Voltage [V]"]
 
-    # A present bundle must contain every field advertised by run metadata.
+    # A present bundle must contain every field advertised by run metadata. The
+    # file names its run, as every real bundle does, so that the read gets that far.
     omitted = tmp_path / "omitted.json"
-    omitted.write_text('{"result":{"Solution":{"Time [s]":[0]}}}')
+    omitted.write_text(json.dumps({"run": {"id": RUN_ID}, "result": {"Solution": {"Time [s]": [0]}}}))
     solution = Solution(
         simulator,
         run(),
@@ -239,6 +241,73 @@ def test_local_result_errors_and_cached_load(tmp_path):
     # Loading a field that is already cached performs no local or remote read.
     solution._fields["Time [s]"] = np.array([0.0])
     solution._load_fields(["Time [s]"])
+
+
+def local_bundle(run_id, voltage):
+    """Return the parts of a bundle that a lazy field read looks at."""
+    return {"run": {"id": run_id}, "result": {"Solution": {"Time [s]": [0], "Voltage [V]": [voltage]}}}
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        # Another run saved under the same file name: the realistic case.
+        local_bundle("11111111-2222-4333-8444-555555555555", 3.0),
+        # Files that name no usable run at all.
+        {"result": {"Solution": {"Time [s]": [0], "Voltage [V]": [3.0]}}},
+        local_bundle("not-a-uuid", 3.0),
+        local_bundle(7, 3.0),
+        [1, 2, 3],
+    ],
+)
+def test_local_fields_are_not_read_from_a_replaced_bundle(tmp_path, replacement):
+    """Refuse to return another file's data under the restored run's ID."""
+    path = tmp_path / "latest.json"
+    path.write_text(json.dumps(local_bundle(RUN_ID, 4.2)))
+    solution = Solution(
+        simulator_with_fields(),
+        run(),
+        idempotency_key="restore-key-001",
+        bundle_path=path,
+        local_result=True,
+        time_column="Time [s]",
+    )
+    assert solution["Time [s]"].tolist() == [0]
+
+    # The path is reused after the solution was restored from it.
+    path.write_text(json.dumps(replacement))
+
+    for _attempt in range(2):
+        with pytest.raises(DandeliionAPIException, match="no longer holds this run") as raised:
+            _ = solution["Voltage [V]"]
+        # The error names the run, so the caller can restore or attach to it again.
+        assert raised.value.run_id == RUN_ID
+        assert raised.value.idempotency_key == "restore-key-001"
+    # A field that was read before the replacement is still served from memory.
+    assert solution["Time [s]"].tolist() == [0]
+    solution._sim._fetch_fields.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "bundle",
+    [
+        # The same run saved again over the same path.
+        {**local_bundle(RUN_ID, 4.1), "log": "a longer log"},
+        # The same ID written in another valid form.
+        local_bundle(RUN_ID.upper(), 4.1),
+        # Members in a different order from the one dump() writes.
+        dict(reversed(list(local_bundle(RUN_ID, 4.1).items()))),
+    ],
+)
+def test_local_fields_are_read_from_any_bundle_of_the_same_run(tmp_path, bundle):
+    """Keep reading the restored run's own bundle however it is written."""
+    path = tmp_path / "latest.json"
+    path.write_text(json.dumps(local_bundle(RUN_ID, 4.2)))
+    solution = Solution(simulator_with_fields(), run(), bundle_path=path, local_result=True, time_column="Time [s]")
+
+    path.write_text(json.dumps(bundle))
+
+    assert solution["Voltage [V]"].tolist() == [4.1]
 
 
 def test_completion_status_reflects_run_state():
