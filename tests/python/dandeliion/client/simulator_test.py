@@ -391,17 +391,42 @@ def test_status_polling_and_join_backoff(monkeypatch):
 
     assert solution.status == "succeeded"
     assert sleeps == [1.0, 1.5, 1.0]
+    # A wait without a limit leaves the configured socket timeouts untouched.
+    assert all(call[2]["timeout"] == (3.05, 30.0) for call in session.calls)
 
 
-def test_join_timeout_before_first_poll(poll_clock):
-    """Stop before the first request if the initial delay consumes the wait."""
+@pytest.mark.parametrize(("answer", "finished"), [("succeeded", True), ("running", False)])
+def test_join_still_polls_when_the_timeout_is_shorter_than_the_poll_interval(poll_clock, answer, finished):
+    """Look at the run once before a short timeout expires, as client 2.0 did."""
+    session = FakeSession(
+        FakeResponse(status_code=202, json_data=run_payload("queued")),
+        FakeResponse(json_data=run_payload(answer)),
+    )
+    solution = Simulator(API_ROOT, TOKEN, _session=session).submit({}, is_blocking=False)
+    if finished:
+        solution.join(timeout=0.25)
+    else:
+        with pytest.raises(DandeliionTimeoutError) as raised:
+            solution.join(timeout=0.25)
+        assert raised.value.code == "join_timeout"
+    # Without this poll, a caller looping over join(timeout=...) with a timeout no
+    # longer than poll_interval would never see the run finish.
+    assert len(session.calls) == 2
+    assert poll_clock.sleeps == [0.25]
+    assert solution._run["status"] == answer
+    # The poll that is due at the deadline is short: its read timeout is cut to the
+    # connect timeout instead of the usual 30 seconds.
+    assert session.calls[1][2]["timeout"] == (3.05, 3.05)
+
+
+def test_join_with_no_time_allowed_does_not_poll(poll_clock):
+    """Raise at once, without a request or a sleep, when the timeout is zero."""
     session = FakeSession(FakeResponse(status_code=202, json_data=run_payload("queued")))
     solution = Simulator(API_ROOT, TOKEN, _session=session).submit({}, is_blocking=False)
-    with pytest.raises(DandeliionTimeoutError) as raised:
-        solution.join(timeout=0.25)
-    assert raised.value.__context__ is None
-    assert poll_clock.now == 0.25
+    with pytest.raises(DandeliionTimeoutError):
+        solution.join(timeout=0)
     assert len(session.calls) == 1
+    assert poll_clock.sleeps == []
 
 
 def test_incremental_logs_are_appended_without_duplicates():
@@ -1278,8 +1303,16 @@ def test_join_gives_up_once_the_outage_outlasts_the_tolerance(poll_clock):
     """Raise the last poll error, naming the run, when the API stays unreachable."""
     session = FakeSession(
         FakeResponse(status_code=202, json_data=run_payload("queued")),
-        *[requests.ConnectionError("down")] * 6,
+        *[requests.ConnectionError("down")] * 7,
     )
+    request_times = []
+    send = session.request
+
+    def timed_request(method, url, **kwargs):
+        request_times.append(poll_clock.now)
+        return send(method, url, **kwargs)
+
+    session.request = timed_request
     simulator = Simulator(API_ROOT, TOKEN, poll_outage_tolerance=14, _session=session)
     solution = simulator.submit({}, is_blocking=False, idempotency_key="outage-key-0001")
 
@@ -1290,8 +1323,10 @@ def test_join_gives_up_once_the_outage_outlasts_the_tolerance(poll_clock):
     # The error carries what is needed to reattach to the still-running simulation.
     assert raised.value.run_id == RUN_ID
     assert raised.value.idempotency_key == "outage-key-0001"
-    assert len(session.calls) == 7
     assert poll_clock.now == 15  # First failure at 1 second, followed by 14 seconds of outage.
+    # The submission, two polls of three attempts each, and one last look exactly at
+    # the deadline: the wait never sleeps up to its limit and gives up unchecked.
+    assert request_times == [0.0, 1.0, 1.5, 2.5, 12.5, 13.0, 14.0, 15.0]
 
 
 def test_outage_tolerance_restarts_after_a_successful_poll(poll_clock):
@@ -1339,7 +1374,8 @@ def test_join_timeout_still_applies_during_an_outage(poll_clock):
     """Let the caller's own wait limit end a join even while polls are failing."""
     session = FakeSession(
         FakeResponse(status_code=202, json_data=run_payload("queued")),
-        *[requests.ConnectionError("down")] * 3,
+        # The three attempts of the first poll, then the poll that falls due at the timeout.
+        *[requests.ConnectionError("down")] * 4,
     )
     solution = Simulator(API_ROOT, TOKEN, _session=session).submit({}, is_blocking=False)
 
@@ -1349,26 +1385,108 @@ def test_join_timeout_still_applies_during_an_outage(poll_clock):
     assert raised.value.code == "join_timeout"
     assert raised.value.run_id == RUN_ID
     assert poll_clock.now == 5
-    assert len(session.calls) == 4
+    # That last poll is a single attempt: nothing is retried once the timeout has passed.
+    assert len(session.calls) == 5
 
 
-def test_join_expires_before_the_next_outage_poll(poll_clock):
-    """Stop at the outage deadline without accepting a later recovery."""
+def test_join_looks_once_more_when_the_tolerance_runs_out(poll_clock):
+    """Notice a recovery at the outage deadline instead of sleeping up to it and giving up."""
     session = FakeSession(
         FakeResponse(status_code=202, json_data=run_payload()),
         unavailable(),
         FakeResponse(json_data=run_payload("succeeded")),
     )
+    # The tolerance (1 second) is shorter than the delay after a failed poll (10 seconds).
+    simulator = Simulator(API_ROOT, TOKEN, max_attempts=1, poll_outage_tolerance=1, _session=session)
+    solution = simulator.submit({}, idempotency_key="short-outage-key")
+
+    assert solution.status == "succeeded"
+    assert poll_clock.sleeps == [1, 1]
+    assert len(session.calls) == 3
+
+
+def test_join_raises_the_last_failure_when_the_tolerance_runs_out(poll_clock):
+    """Give up at the outage deadline with the error of the poll made at that moment."""
+    last = FakeResponse(
+        status_code=503,
+        json_data={"error": {"code": "service_unavailable", "message": "still down", "request_id": "request-last"}},
+    )
+    session = FakeSession(FakeResponse(status_code=202, json_data=run_payload()), unavailable(), last)
     simulator = Simulator(API_ROOT, TOKEN, max_attempts=1, poll_outage_tolerance=1, _session=session)
     with pytest.raises(DandeliionAPIException) as raised:
         simulator.submit({}, idempotency_key="short-outage-key")
 
     assert poll_clock.sleeps == [1, 1]
-    assert len(session.calls) == 2
+    assert poll_clock.now == 2
+    assert len(session.calls) == 3
     assert raised.value.status_code == 503
-    assert raised.value.request_id == "request-503"
+    # The newest failure is reported, not the one that started the outage.
+    assert raised.value.request_id == "request-last"
     assert raised.value.run_id == RUN_ID
     assert raised.value.idempotency_key == "short-outage-key"
+
+
+def test_join_survives_an_outage_shorter_than_a_small_tolerance(poll_clock):
+    """Make a tolerance below max_poll_interval worth more than a delay before the error."""
+    session = FakeSession(
+        FakeResponse(status_code=202, json_data=run_payload("queued")),
+        *[requests.ConnectionError("down")] * 3,
+        FakeResponse(json_data=run_payload("succeeded")),
+    )
+    simulator = Simulator(API_ROOT, TOKEN, poll_outage_tolerance=5, _session=session)
+    solution = simulator.submit({}, is_blocking=False)
+
+    solution.join()
+
+    assert solution.status == "succeeded"
+    # The first failure is at 1 second, so the tolerance ends at 6 seconds. The
+    # 10-second delay after the failed poll is cut to that moment, and the poll that
+    # is then due finds the API back.
+    assert poll_clock.sleeps == [1.0, 0.5, 1.0, 3.5]
+    assert poll_clock.now == 6
+
+
+def test_join_makes_the_retry_that_is_due_at_the_timeout(poll_clock):
+    """Run a retry whose backoff was cut short by the timeout instead of dropping it."""
+    session = FakeSession(
+        FakeResponse(status_code=202, json_data=run_payload("queued")),
+        requests.ConnectionError("down"),
+        FakeResponse(json_data=run_payload("succeeded")),
+    )
+    solution = Simulator(API_ROOT, TOKEN, _session=session).submit({}, is_blocking=False)
+
+    # The first attempt fails at 1 second. Its 0.5-second backoff is cut to the 0.25
+    # seconds that are left, and the retry then succeeds.
+    solution.join(timeout=1.25)
+
+    assert solution.status == "succeeded"
+    assert poll_clock.sleeps == [1.0, 0.25]
+
+
+@pytest.mark.parametrize(("retry_after", "polled_again"), [("60", False), ("2", True)])
+def test_join_never_polls_earlier_than_the_server_asked(poll_clock, retry_after, polled_again):
+    """Skip the last look only when it would ignore the server's Retry-After."""
+    busy = unavailable()
+    busy.headers["Retry-After"] = retry_after
+    session = FakeSession(
+        FakeResponse(status_code=202, json_data=run_payload()),
+        busy,
+        FakeResponse(json_data=run_payload("succeeded")),
+    )
+    simulator = Simulator(API_ROOT, TOKEN, max_attempts=1, poll_outage_tolerance=5, _session=session)
+    solution = simulator.submit({}, is_blocking=False)
+    if polled_again:
+        # The server's 2 seconds have long passed when the tolerance runs out.
+        solution.join()
+        assert solution.status == "succeeded"
+    else:
+        with pytest.raises(DandeliionAPIException) as raised:
+            solution.join()
+        assert raised.value.status_code == 503
+        assert raised.value.retry_after == 60
+    # Either way the wait sleeps to the end of the 5-second tolerance, not beyond it.
+    assert poll_clock.sleeps == [1, 5]
+    assert len(session.calls) == (3 if polled_again else 2)
 
 
 def test_join_respects_retry_after_on_last_attempt(poll_clock):
@@ -1406,12 +1524,14 @@ def test_join_bounds_retries_within_a_poll(poll_clock, timeout, expected_time, c
     assert busy.closed
     assert poll_clock.now == expected_time
     assert len(session.calls) == 2
-    assert session.calls[1][2]["timeout"][1] == timeout - 1
+    # The read timeout is cut to the time the wait has left, but never below the
+    # connect timeout, so the poll can still complete.
+    assert session.calls[1][2]["timeout"] == (3.05, max(timeout - 1, 3.05))
 
 
-@pytest.mark.parametrize("status", [200, 404])
-def test_join_rejects_a_late_response(poll_clock, status):
-    """Enforce the timeout even if the request returns a terminal state or an error."""
+@pytest.mark.parametrize(("status", "answer"), [(200, "succeeded"), (200, "running"), (404, None)])
+def test_join_uses_an_answer_that_arrives_after_the_timeout(poll_clock, status, answer):
+    """Keep a slow answer: the caller needs the newest state or the permanent error."""
 
     class SlowSession(FakeSession):
         def request(self, method, url, **kwargs):
@@ -1419,13 +1539,24 @@ def test_join_rejects_a_late_response(poll_clock, status):
                 poll_clock.now += 3
             return super().request(method, url, **kwargs)
 
-    late = FakeResponse(status_code=status, json_data=run_payload("succeeded") if status == 200 else {})
+    late = FakeResponse(status_code=status, json_data=run_payload(answer) if answer else {})
     session = SlowSession(FakeResponse(status_code=202, json_data=run_payload()), late)
     solution = Simulator(API_ROOT, TOKEN, _session=session).submit({}, is_blocking=False)
-    with pytest.raises(DandeliionTimeoutError):
+    if answer == "succeeded":
+        # The run has finished, so reporting a timeout instead would be wrong.
         solution.join(timeout=2)
+    elif answer == "running":
+        with pytest.raises(DandeliionTimeoutError):
+            solution.join(timeout=2)
+    else:
+        # A permanent error is not hidden behind a timeout that invites a retry.
+        with pytest.raises(DandeliionAPIException) as raised:
+            solution.join(timeout=2)
+        assert not isinstance(raised.value, DandeliionTimeoutError)
+        assert raised.value.status_code == 404
     assert late.closed
-    assert solution._run["status"] == "queued"
+    assert solution._run["status"] == (answer or "queued")
+    assert len(session.calls) == 2
 
 
 def test_blocking_submit_error_names_the_accepted_run():

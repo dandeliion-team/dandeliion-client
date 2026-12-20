@@ -21,6 +21,9 @@ All notable changes to this project will be documented in this file.
 - `join()` and blocking `solve()`/`submit()` keep polling through API outages
   for up to `poll_outage_tolerance` seconds (300 by default) instead of failing
   on the first unreachable poll; set it to `0` for the previous behaviour
+- `join(timeout=...)` also limits the retries and the read timeout of its
+  status polls, so an unresponsive API no longer holds a wait far beyond its
+  limit; the poll that is due when the limit is reached still runs once
 - `key in solution` checks the result field catalog without downloading data
 - `dump()` on a solution restored from a complete bundle validates the local
   copy before replacing the destination and skips a second download

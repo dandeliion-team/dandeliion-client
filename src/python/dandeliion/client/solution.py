@@ -414,7 +414,9 @@ class Solution(Mapping[str, np.ndarray]):
 
         Args:
             timeout: Optional overall wait limit in seconds. ``None`` waits
-                indefinitely.
+                indefinitely. The status poll that is due when the limit is
+                reached still runs once, so a run that has just finished is
+                not reported as a timeout.
 
         Raises:
             DandeliionInterfaceException: If ``timeout`` is invalid.

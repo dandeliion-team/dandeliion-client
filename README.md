@@ -81,6 +81,12 @@ between polls. A successful poll resets the outage timer. An overall
 after the first poll exhausts its usual request attempts. See
 [Finding and reattaching to runs](#finding-and-reattaching-to-runs).
 
+Neither limit ends a wait without a last look at the run. The status poll that
+is due when a limit is reached still runs once, unless the API asked for a
+longer pause with `Retry-After`. The read timeout of a poll is cut to the time
+the wait has left, but not below the connect timeout, so a wait normally ends
+within a few seconds of its limit even when the API does not answer.
+
 Every submission receives an idempotency key. The client generates one by
 default and reuses it for bounded transport retries, or the caller can provide
 a stable key:

@@ -466,7 +466,12 @@ def _validate_bundle_copy(filepath: Path, solution: Solution) -> None:
 
 
 class _PollWait:
-    """Share the deadlines for one blocking wait across polls and HTTP retries."""
+    """Share the deadlines for one blocking wait across polls and HTTP retries.
+
+    Both deadlines limit how long the wait keeps sleeping and retrying. They are
+    checked before each sleep, never between a sleep and the attempt it leads
+    to, so the attempt that falls due when a deadline arrives still runs once.
+    """
 
     def __init__(self, run_id: str, timeout: float | None, tolerance: float):
         self.run_id = run_id
@@ -488,27 +493,61 @@ class _PollWait:
         self.outage_deadline = math.inf
         self.last_error = None
 
-    def remaining(self) -> float:
-        """Return the remaining seconds or raise the error for the earlier deadline."""
-        remaining = min(self.deadline, self.outage_deadline) - time.monotonic()
-        if remaining > 0:
-            return remaining
+    def _left(self) -> float:
+        """Return the seconds until the earlier deadline, negative once it has passed."""
+        return min(self.deadline, self.outage_deadline) - time.monotonic()
+
+    def _expired(self) -> DandeliionAPIException:
+        """Return the error for whichever deadline ends the wait."""
         if self.outage_deadline < self.deadline:
             assert self.last_error is not None
-            raise self.last_error
-        raise DandeliionTimeoutError(
+            return self.last_error
+        return DandeliionTimeoutError(
             f"Run {self.run_id} did not become terminal within {self.timeout} seconds.",
             code="join_timeout",
         )
+
+    def remaining(self) -> float:
+        """Return the remaining seconds or raise the error for the earlier deadline."""
+        remaining = self._left()
+        if remaining > 0:
+            return remaining
+        raise self._expired()
+
+    def pause(self, delay: float, *, not_before: float = 0.0) -> None:
+        """Sleep before the next attempt without outlasting either deadline.
+
+        ``not_before`` is the minimum pause the server asked for (Retry-After).
+        """
+        remaining = self.remaining()
+        time.sleep(min(delay, remaining))
+        # Sleeping up to a deadline and then giving up without looking would turn a
+        # short timeout or tolerance into a plain delay: the caller would never see
+        # that the run had finished or that the API was back. So the attempt that is
+        # due now still runs. The exception is a server that asked for a longer pause
+        # than the wait had left: a request now would ignore its Retry-After.
+        if not_before > remaining:
+            raise self._expired()
+
+    def attempt_timeout(self, timeout: tuple[float, float]) -> tuple[float, float]:
+        """Cut one attempt's read timeout to the time this wait has left."""
+        # The read keeps at least the connect timeout, because the attempt that is due
+        # at a deadline must still be able to finish. That floor also bounds how far a
+        # hanging API can carry a wait past its limit (about twice the connect timeout).
+        connect, read = timeout
+        return connect, min(read, max(self._left(), connect))
 
 
 def _wait_for_retry(error: DandeliionAPIException, attempt: int, poll_wait: _PollWait | None) -> None:
     """Apply the normal request backoff within any active polling deadlines."""
     delay = error.retry_after if error.retry_after is not None else 0.5 * (2**attempt)
-    if poll_wait is not None:
-        poll_wait.failed(error)
-        delay = min(delay, poll_wait.remaining())
-    time.sleep(delay)
+    if poll_wait is None:
+        time.sleep(delay)
+        return
+    poll_wait.failed(error)
+    # Raises instead of sleeping once a deadline has passed, so a wait never retries
+    # beyond its limits; a retry that is merely due at a deadline is still made.
+    poll_wait.pause(delay, not_before=error.retry_after or 0.0)
 
 
 class Simulator:
@@ -553,8 +592,9 @@ class Simulator:
                 first attempt.
             poll_outage_tolerance: Seconds from the first transient failure
                 to allow for retries and further polls. A successful poll
-                resets this limit. ``0`` stops after the first poll exhausts
-                its usual request attempts.
+                resets this limit. The poll that is due when the limit is
+                reached still runs once. ``0`` stops after the first poll
+                exhausts its usual request attempts.
             _session: Internal test hook for supplying a requests-compatible
                 session. Application code should leave this unset.
 
@@ -755,9 +795,10 @@ class Simulator:
         for attempt in range(self.max_attempts):
             timeout = self.result_timeout if result_request else self.request_timeout
             if poll_wait is not None:
-                # Check again after sleeping, including before every internal retry.
-                remaining = poll_wait.remaining()
-                timeout = min(timeout[0], remaining), min(timeout[1], remaining)
+                # No attempt is refused here. The wait checks its deadlines before each
+                # sleep (see _PollWait.pause), so this attempt is one that is already
+                # due; it only gets less time to read the answer.
+                timeout = poll_wait.attempt_timeout(timeout)
             try:
                 response = self._session.request(
                     method,
@@ -1036,9 +1077,9 @@ class Simulator:
             raise DandeliionAPIException("The API returned invalid run JSON.") from exc
         finally:
             response.close()
-        # Socket timeouts bound individual operations, not the entire request.
-        if poll_wait is not None:
-            poll_wait.remaining()
+        # A validated answer is always kept, even one that arrives after a deadline:
+        # it is the newest known state of the run. Discarding it would report a
+        # finished run as a timeout. _join decides what an expired wait means.
         solution._set_run(run)
         return run["status"]
 
@@ -1066,10 +1107,14 @@ class Simulator:
             )
         wait = _PollWait(solution.run_id, timeout, self.poll_outage_tolerance)
         delay = self.poll_interval
+        # Minimum pause the server asked for after a failed poll (Retry-After), if any.
+        not_before = 0.0
         previous = solution._run["status"]
         outage_logged = False
         while solution._run["status"] not in TERMINAL_STATUSES:
-            time.sleep(min(delay, wait.remaining()))
+            # Raises once a deadline has passed. A sleep that only reaches a deadline
+            # is still followed by its poll, so a wait always ends on a look at the run.
+            wait.pause(delay, not_before=not_before)
             try:
                 current = self._refresh(solution, poll_wait=wait)
             except DandeliionAPIException as exc:
@@ -1077,13 +1122,20 @@ class Simulator:
                 # Propagate that exception once, with its original traceback.
                 if isinstance(exc, DandeliionTimeoutError) or exc is wait.last_error:
                     raise
-                transient = self._is_transient(exc)
-                if transient:
-                    wait.failed(exc)
+                # A permanent error (such as 404) is this poll's answer however late it
+                # arrives, so a deadline error must never replace it.
+                if not self._is_transient(exc):
+                    raise
+                # The run keeps executing through a network or API blip, and one poll
+                # has only a few seconds of retries. Ride the outage out for up to the
+                # tolerance instead of abandoning the run.
+                wait.failed(exc)
                 remaining = wait.remaining()
-                if not transient or not self.poll_outage_tolerance:
+                # Zero keeps the 2.0 behaviour: the first failed poll ends the wait.
+                if not self.poll_outage_tolerance:
                     raise
                 if not outage_logged:
+                    # Say once per outage why the wait is taking longer; never per poll.
                     logger.warning(
                         "Status polling for run %s is failing (%s); retrying for up to %.0f seconds.",
                         solution.run_id,
@@ -1091,10 +1143,13 @@ class Simulator:
                         remaining,
                     )
                     outage_logged = True
-                delay = max(self.max_poll_interval, exc.retry_after or 0.0)
+                # Back off fully while the API is unreachable, or for longer if it asked.
+                not_before = exc.retry_after or 0.0
+                delay = max(self.max_poll_interval, not_before)
                 continue
             wait.recovered()
             outage_logged = False
+            not_before = 0.0
             delay = self.poll_interval if current != previous else min(delay * 1.5, self.max_poll_interval)
             previous = current
 
