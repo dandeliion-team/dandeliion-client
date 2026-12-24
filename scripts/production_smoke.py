@@ -55,6 +55,16 @@ def main() -> int:
     solution.join()
     if solution.status != "succeeded":
         raise RuntimeError(f"Smoke run ended in {solution.status}: {solution.log}")
+    # API v2 also reports a solver that stopped early as "succeeded", and every later
+    # step would pass on such a result, so require the complete one explicitly.
+    if solution.completion_status != "complete":
+        raise RuntimeError(f"Smoke run published a {solution.completion_status} result: {solution.log}")
+    # Reattaching and listing only read. They prove that a lost handle can be recovered
+    # without submitting again, so the test still consumes exactly one use.
+    if simulator.attach(solution.run_id).status != "succeeded":
+        raise RuntimeError("The reattached run did not report the finished state")
+    if solution.run_id not in {run.run_id for run in simulator.list_runs(limit=25)}:
+        raise RuntimeError("The smoke run is missing from the newest listed runs")
     fields = list(solution)
     selected = next((field for field in fields if field != "Time [s]"), fields[0])
     _ = solution[selected]
@@ -62,6 +72,9 @@ def main() -> int:
     solution.dump(args.output)
     restored = Simulator.restore(args.output)
     _ = restored[selected]
+    # The completion status must survive the bundle, or it is lost for offline use.
+    if restored.completion_status != "complete":
+        raise RuntimeError("The restored bundle lost the result's completion status")
     print(f"API v2 smoke test passed for run {solution.run_id}")
     return 0
 

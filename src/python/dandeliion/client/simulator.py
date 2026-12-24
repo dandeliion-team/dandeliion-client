@@ -4,19 +4,21 @@
 
 from __future__ import annotations
 
+import ast
+import contextlib
+import functools
 import json
 import logging
 import math
 import os
 import re
-import shutil
 import tempfile
 import time
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import Any
-from urllib.parse import urljoin, urlparse, urlunparse
+from typing import Any, Concatenate, ParamSpec, TypeVar
+from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
 
 import ijson
 import numpy as np
@@ -51,9 +53,80 @@ TOKEN_RE = re.compile(r"^[0-9a-f]{64}$")
 RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 BUNDLE_FORMAT = "dandeliion-client-solution"
 BUNDLE_VERSION = 2
+# Values the model writes to a result Header; used only when recovering the status
+# from a saved bundle, where it cannot be cross-checked against live run metadata.
+COMPLETION_STATUSES = frozenset({"complete", "partial"})
 DEFAULT_LOG_LIMIT = 64 * 1024
 DOWNLOAD_CHUNK_SIZE = 64 * 1024
 MAX_SELECTED_FIELDS = 100
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _with_run_context(
+    method: Callable[Concatenate[Any, Solution, _P], _R],
+) -> Callable[Concatenate[Any, Solution, _P], _R]:
+    """Make a solution operation's API errors name the run they concern."""
+
+    @functools.wraps(method)
+    def wrapper(self: Any, solution: Solution, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        try:
+            return method(self, solution, *args, **kwargs)
+        except DandeliionAPIException as exc:
+            # An accepted run keeps executing (and was charged) whatever fails on the
+            # client side. Record how to find it again so the caller can reattach
+            # instead of resubmitting; never overwrite a more specific value.
+            if exc.run_id is None:
+                exc.run_id = solution.run_id
+            if exc.idempotency_key is None:
+                exc.idempotency_key = solution.idempotency_key
+            raise
+
+    return wrapper
+
+
+def _accepted_run_id(payload: Any) -> str | None:
+    """Return the run UUID from an accepted-submission body, if it has a valid one."""
+    # Used only to label an error after a 202 whose body failed validation, so the
+    # caller can still reattach. A UUID is the only part of such a body that is safe
+    # to reuse: it is validated here and never used to choose a URL by itself.
+    if not isinstance(payload, Mapping):
+        return None
+    try:
+        return str(uuid.UUID(payload.get("id")))
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+# Matches one Django REST Framework ErrorDetail inside a Python repr and captures its
+# text as a quoted string literal. API 2.0.x sends such a repr as the message of a
+# validation failure, and the code as a one-element list, instead of plain strings.
+_ERROR_DETAIL_RE = re.compile(r"""ErrorDetail\(string=('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"), code=""")
+
+
+def _error_code(value: Any) -> str:
+    """Return a usable error code from an API error object."""
+    if isinstance(value, str):
+        return value
+    # Keep the real code from a validation failure's list rather than discarding it.
+    if isinstance(value, list) and value and isinstance(value[0], str) and value[0]:
+        return value[0]
+    return "request_failed"
+
+
+def _error_message(value: str) -> str:
+    """Return readable text from an API error message."""
+    details = []
+    for literal in _ERROR_DETAIL_RE.findall(value):
+        try:
+            # literal_eval only undoes the quoting and escaping of that one string
+            # literal; the pattern above admits nothing else.
+            details.append(str(ast.literal_eval(literal)))
+        except (ValueError, SyntaxError):
+            return value
+    # A message that is not such a repr is passed through untouched.
+    return "; ".join(details) if details else value
 
 
 def _require_mapping(value: Any, label: str) -> Mapping[str, Any]:
@@ -153,6 +226,29 @@ def _validated_urls(value: Any, collection_url: str, run_id: str) -> dict[str, s
     return validated
 
 
+def _next_cursor(value: Any, collection_url: str) -> str | None:
+    """Extract the pagination cursor from a run-list ``next`` link."""
+    if value is None:
+        return None
+    link = _require_string(value, "run list 'next' link", allow_empty=False)
+    collection = urlparse(collection_url)
+    resolved = urljoin(f"{collection.scheme}://{collection.netloc}/", link)
+    parsed = urlparse(resolved)
+    # The link is server-provided, so it gets the same checks as run links and is
+    # never requested as given: only its opaque cursor is reused, against the
+    # trusted collection URL. That keeps the token on the configured origin.
+    if parsed.username or parsed.password or parsed.fragment:
+        raise DandeliionAPIException("The API returned an unsafe pagination link.")
+    if _origin(resolved) != _origin(collection_url):
+        raise DandeliionAPIException("The API returned a cross-origin pagination link.")
+    if parsed.path.rstrip("/") != collection.path.rstrip("/"):
+        raise DandeliionAPIException("The API returned an unexpected pagination link.")
+    cursors = parse_qs(parsed.query, keep_blank_values=True).get("cursor", [])
+    if len(cursors) != 1 or not cursors[0]:
+        raise DandeliionAPIException("The API returned a pagination link without exactly one cursor.")
+    return cursors[0]
+
+
 def _validate_artifacts(value: Any) -> dict[str, Any]:
     """Validate and copy artifact metadata from a run response."""
     payload = _require_mapping(value, "artifact metadata")
@@ -171,8 +267,16 @@ def _validate_artifacts(value: Any) -> dict[str, Any]:
         raise DandeliionAPIException("The API returned invalid solution field metadata.")
     if len(set(solution_fields)) != len(solution_fields):
         raise DandeliionAPIException("The API returned duplicate solution field metadata.")
+    # API v2 publishes usable early-stopped output as "succeeded" with a "partial"
+    # completion status. Keep it so a partial result is not mistaken for a complete
+    # one. Only the type is checked: a status value added by a later API release must
+    # not break every status poll. Older deployments and bundles omit the field.
+    completion_status = payload.get("completion_status")
+    if completion_status is not None and (not isinstance(completion_status, str) or not completion_status):
+        raise DandeliionAPIException("The API returned invalid completion status metadata.")
     return {
         "available": available,
+        "completion_status": completion_status,
         "result_size": result_size,
         "solution_fields": list(solution_fields),
         "expires_at": _require_optional_string(payload.get("expires_at"), "artifact expiry"),
@@ -268,6 +372,22 @@ def _bundle_has_result(filepath: Path) -> bool:
     raise DandeliionAPIException("The restore bundle does not contain a result member.")
 
 
+def _bundle_header_completion(filepath: Path) -> str | None:
+    """Read the completion status saved in a bundle's result Header, if present."""
+    try:
+        with filepath.open("rb") as handle:
+            for prefix, event, value in ijson.parse(handle, use_float=True):
+                if prefix == "result.Header.Completion status":
+                    return value if event == "string" and value in COMPLETION_STATUSES else None
+                if prefix == "result.Solution":
+                    # API results write the Header before Solution. Stopping here keeps
+                    # restore from scanning every result array of a large bundle.
+                    return None
+    except (OSError, ijson.JSONError, UnicodeError, ValueError) as exc:
+        raise DandeliionAPIException("The restore file is not valid JSON.") from exc
+    return None
+
+
 def _result_array(value: Any, label: str) -> np.ndarray:
     """Convert a JSON array to a validated numeric NumPy array."""
     if not isinstance(value, list):
@@ -281,22 +401,54 @@ def _result_array(value: Any, label: str) -> np.ndarray:
     return array
 
 
+def _validate_streamed_field(events: Iterator[tuple[str, str, Any]], field: str) -> None:
+    """Consume one rectangular numeric array without materialising its values."""
+    first = next(events, None)
+    if first is None or first[1] != "start_array":
+        raise DandeliionAPIException(f"The full result field '{field}' is not a JSON array.")
+
+    # Each open array records its length and the shape of its first element.
+    # Scalars have shape (), so mixing scalars and nested arrays also fails.
+    stack: list[tuple[int, tuple[int, ...] | None]] = [(0, None)]
+    for _, event, value in events:
+        if event == "start_array":
+            stack.append((0, None))
+            continue
+        if event == "end_array":
+            length, child_shape = stack.pop()
+            if not stack:
+                return
+            shape = (length, *(child_shape or ()))
+        else:
+            # The Python ijson backend can emit integers too large for a
+            # numeric NumPy dtype or even for conversion by math.isfinite.
+            if event != "number":
+                raise DandeliionAPIException(f"The full result field '{field}' contains nonnumeric data.")
+            if isinstance(value, int) and not -(2**63) <= value < 2**64:
+                raise DandeliionAPIException(f"The full result field '{field}' has an out-of-range integer.")
+            if not math.isfinite(value):
+                raise DandeliionAPIException(f"The full result field '{field}' must contain only finite numbers.")
+            shape = ()
+
+        length, expected_shape = stack[-1]
+        if expected_shape is not None and shape != expected_shape:
+            raise DandeliionAPIException(f"The full result field '{field}' is not a rectangular array.")
+        stack[-1] = (length + 1, shape)
+    raise DandeliionAPIException(f"The full result field '{field}' is incomplete.")
+
+
 def _validate_streamed_bundle_result(filepath: Path, expected_fields: list[str]) -> None:
-    """Incrementally validate a downloaded result and its ordered field names."""
+    """Incrementally validate a bundle's result and its ordered field names."""
     result_started = False
     result_finished = False
     solution_started = False
     solution_finished = False
     fields: list[str] = []
     field_set: set[str] = set()
-    pending_field: str | None = None
     try:
         with filepath.open("rb") as handle:
-            for prefix, event, value in ijson.parse(handle, use_float=True):
-                if pending_field is not None:
-                    if event != "start_array":
-                        raise DandeliionAPIException(f"The full result field '{pending_field}' is not a JSON array.")
-                    pending_field = None
+            events = iter(ijson.parse(handle, use_float=True))
+            for prefix, event, value in events:
                 if prefix == "result" and event == "start_map":
                     if result_started:
                         raise DandeliionAPIException("The full result contains duplicate result objects.")
@@ -312,17 +464,140 @@ def _validate_streamed_bundle_result(filepath: Path, expected_fields: list[str])
                         raise DandeliionAPIException(f"The full result contains duplicate field '{value}'.")
                     field_set.add(value)
                     fields.append(value)
-                    pending_field = value
+                    _validate_streamed_field(events, value)
                 elif prefix == "result.Solution" and event == "end_map":
                     solution_finished = True
     except DandeliionAPIException:
         raise
     except (OSError, ijson.JSONError, UnicodeError, ValueError) as exc:
-        raise DandeliionAPIException("The API returned invalid full-result JSON.") from exc
+        raise DandeliionAPIException("The bundle contains invalid full-result JSON.") from exc
     if not result_started or not result_finished or not solution_started or not solution_finished:
-        raise DandeliionAPIException("The API result does not contain a complete Solution object.")
+        raise DandeliionAPIException("The bundle result does not contain a complete Solution object.")
     if fields != expected_fields:
         raise DandeliionAPIException("The full result fields do not match run metadata.")
+
+
+def _validate_bundle_copy(filepath: Path, solution: Solution) -> None:
+    """Verify that a local copy still contains the restored run and its result."""
+    # Reuse the offline reader to check all metadata, including older v2 bundles.
+    # Restore is lazy, so the streamed validation below still checks the result.
+    try:
+        copied = Simulator.restore(filepath)
+    except DandeliionInterfaceException as exc:
+        raise DandeliionAPIException("The source file is no longer a supported solution bundle.") from exc
+    if copied.run_id != solution.run_id:
+        raise DandeliionAPIException("The source bundle now belongs to a different run.")
+    fields = solution._run["artifacts"]["solution_fields"]
+    if (
+        not copied._local_result
+        or copied._run["artifacts"]["solution_fields"] != fields
+        or copied.completion_status != solution.completion_status
+    ):
+        raise DandeliionAPIException("The source bundle no longer matches the restored result metadata.")
+    _validate_streamed_bundle_result(filepath, fields)
+
+
+def _bundle_chunks(source: Path) -> Generator[bytes, None, None]:
+    """Yield a restored bundle's bytes, reporting a backing file that cannot be read."""
+    # Only failures of the backing file are converted here. The caller writes the
+    # chunks itself, so an error on the destination side stays an OSError and is
+    # never mistaken for a lost bundle.
+    try:
+        with source.open("rb") as handle:
+            while chunk := handle.read(DOWNLOAD_CHUNK_SIZE):
+                yield chunk
+    except OSError as exc:
+        raise DandeliionAPIException("The restored bundle file can no longer be read.") from exc
+
+
+class _PollWait:
+    """Share the deadlines for one blocking wait across polls and HTTP retries.
+
+    Both deadlines limit how long the wait keeps sleeping and retrying. They are
+    checked before each sleep, never between a sleep and the attempt it leads
+    to, so the attempt that falls due when a deadline arrives still runs once.
+    """
+
+    def __init__(self, run_id: str, timeout: float | None, tolerance: float):
+        self.run_id = run_id
+        self.timeout = timeout
+        self.tolerance = tolerance
+        self.deadline = time.monotonic() + timeout if timeout is not None else math.inf
+        self.outage_deadline = math.inf
+        self.retry_at = -math.inf
+        self.last_error: DandeliionAPIException | None = None
+
+    def failed(self, error: DandeliionAPIException) -> None:
+        """Start timing a continuous outage on its first failed attempt."""
+        # Count Retry-After and the outage from the same instant. If the two are
+        # equal, time spent handling this failure must not rule out the last poll.
+        now = time.monotonic()
+        self.retry_at = now + (error.retry_after or 0.0)
+        # Zero preserves the ordinary retry policy for a single poll.
+        if self.tolerance and self.last_error is None:
+            self.outage_deadline = now + self.tolerance
+        self.last_error = error
+
+    def recovered(self) -> None:
+        """A successful poll ends the outage without extending the caller's wait."""
+        self.outage_deadline = math.inf
+        self.retry_at = -math.inf
+        self.last_error = None
+
+    @property
+    def _end(self) -> float:
+        """Return the earlier of the caller's deadline and the outage deadline."""
+        return min(self.deadline, self.outage_deadline)
+
+    def _expired(self) -> DandeliionAPIException:
+        """Return the error for whichever deadline ends the wait."""
+        if self.outage_deadline < self.deadline:
+            assert self.last_error is not None
+            return self.last_error
+        return DandeliionTimeoutError(
+            f"Run {self.run_id} did not become terminal within {self.timeout} seconds.",
+            code="join_timeout",
+        )
+
+    def remaining(self, now: float) -> float:
+        """Return the remaining seconds or raise the error for the earlier deadline."""
+        remaining = self._end - now
+        if remaining > 0:
+            return remaining
+        raise self._expired()
+
+    def pause(self, delay: float) -> None:
+        """Wait for both the local backoff and Retry-After, up to the earlier deadline."""
+        now = time.monotonic()
+        remaining = self.remaining(now)
+        time.sleep(min(max(delay, self.retry_at - now), remaining))
+        # Sleeping up to a deadline and then giving up without looking would turn a
+        # short timeout or tolerance into a plain delay: the caller would never see
+        # that the run had finished or that the API was back. So the attempt that is
+        # due now still runs. The exception is a server that asked for a longer pause
+        # than the wait had left: a request now would ignore its Retry-After.
+        if self.retry_at > self._end:
+            raise self._expired()
+
+    def attempt_timeout(self, timeout: tuple[float, float]) -> tuple[float, float]:
+        """Cut one attempt's read timeout to the time this wait has left."""
+        # The read keeps at least the connect timeout, because the attempt that is due
+        # at a deadline must still be able to finish. That floor also bounds how far a
+        # hanging API can carry a wait past its limit (about twice the connect timeout).
+        connect, read = timeout
+        return connect, min(read, max(self._end - time.monotonic(), connect))
+
+
+def _wait_for_retry(error: DandeliionAPIException, attempt: int, poll_wait: _PollWait | None) -> None:
+    """Apply the normal request backoff within any active polling deadlines."""
+    delay = error.retry_after if error.retry_after is not None else 0.5 * (2**attempt)
+    if poll_wait is None:
+        time.sleep(delay)
+        return
+    poll_wait.failed(error)
+    # The wait already tracks the server's pause. Only add local backoff when
+    # the server supplied no delay.
+    poll_wait.pause(delay if error.retry_after is None else 0.0)
 
 
 class Simulator:
@@ -343,6 +618,7 @@ class Simulator:
         poll_interval: float = 1.0,
         max_poll_interval: float = 10.0,
         max_attempts: int = 3,
+        poll_outage_tolerance: float = 300.0,
         _session: requests.Session | None = None,
     ):
         """Initialize an API v2 simulator.
@@ -364,6 +640,11 @@ class Simulator:
                 status polls.
             max_attempts: Total attempts for retryable requests, including the
                 first attempt.
+            poll_outage_tolerance: Seconds from the first transient failure
+                to allow for retries and further polls. A successful poll
+                resets this limit. The poll that is due when the limit is
+                reached still runs once. ``0`` stops after the first poll
+                exhausts its usual request attempts.
             _session: Internal test hook for supplying a requests-compatible
                 session. Application code should leave this unset.
 
@@ -391,9 +672,19 @@ class Simulator:
             raise DandeliionInterfaceException("poll_interval must be positive and no greater than max_poll_interval.")
         if not isinstance(max_attempts, int) or isinstance(max_attempts, bool) or max_attempts < 1:
             raise DandeliionInterfaceException("max_attempts must be a positive integer.")
+        # A wait can last hours, far longer than the per-request retry budget, so the
+        # outage a wait may ride out is configured separately from max_attempts.
+        if (
+            not isinstance(poll_outage_tolerance, (int, float))
+            or isinstance(poll_outage_tolerance, bool)
+            or not math.isfinite(poll_outage_tolerance)
+            or poll_outage_tolerance < 0
+        ):
+            raise DandeliionInterfaceException("poll_outage_tolerance must be a non-negative number of seconds.")
         self.poll_interval = float(poll_interval)
         self.max_poll_interval = float(max_poll_interval)
         self.max_attempts = max_attempts
+        self.poll_outage_tolerance = float(poll_outage_tolerance)
         self._session = _session or requests.Session()
 
     @staticmethod
@@ -453,6 +744,13 @@ class Simulator:
         return min(max(delay, 0.0), 60.0) if math.isfinite(delay) else None
 
     @staticmethod
+    def _is_transient(exc: DandeliionAPIException) -> bool:
+        """Return whether an error is a temporary transport or service failure."""
+        if exc.status_code is None:
+            return exc.code == "transport_error"
+        return exc.status_code in RETRYABLE_STATUSES and exc.code != "authorization_unknown"
+
+    @staticmethod
     def _error_payload(response: requests.Response) -> dict[str, Any]:
         """Normalize a structured or fallback API error response."""
         try:
@@ -469,9 +767,11 @@ class Simulator:
             }
         error = payload.get("error")
         if isinstance(error, Mapping):
-            code = error.get("code") if isinstance(error.get("code"), str) else "request_failed"
+            # Validation failures arrive with a list code and a repr message; without
+            # these helpers the user saw "request_failed: [ErrorDetail(string=...)]".
+            code = _error_code(error.get("code"))
             message = (
-                error.get("message")
+                _error_message(error["message"])
                 if isinstance(error.get("message"), str)
                 else response.reason or "The request failed."
             )
@@ -502,10 +802,9 @@ class Simulator:
         response: requests.Response,
         *,
         idempotency_key: str | None = None,
-        parsed_error: dict[str, Any] | None = None,
     ) -> DandeliionAPIException:
         """Create the appropriate public exception for an error response."""
-        error = parsed_error or self._error_payload(response)
+        error = self._error_payload(response)
         message = f"DandeLiion API request failed ({response.status_code}, {error['code']}): {error['message']}"
         kwargs = {
             "status_code": response.status_code,
@@ -539,11 +838,17 @@ class Simulator:
         result_request: bool = False,
         idempotency_key: str | None = None,
         submission: bool = False,
+        poll_wait: _PollWait | None = None,
     ) -> requests.Response:
         """Execute one bounded, redirect-free request with retry handling."""
         expected = set(expected_status)
-        last_transport_error: requests.RequestException | None = None
         for attempt in range(self.max_attempts):
+            timeout = self.result_timeout if result_request else self.request_timeout
+            if poll_wait is not None:
+                # No attempt is refused here. The wait checks its deadlines before each
+                # sleep (see _PollWait.pause), so this attempt is one that is already
+                # due; it only gets less time to read the answer.
+                timeout = poll_wait.attempt_timeout(timeout)
             try:
                 response = self._session.request(
                     method,
@@ -551,20 +856,20 @@ class Simulator:
                     headers=self._headers(headers),
                     data=data,
                     params=params,
-                    timeout=self.result_timeout if result_request else self.request_timeout,
+                    timeout=timeout,
                     allow_redirects=False,
                     stream=stream,
                 )
             except requests.RequestException as exc:
-                last_transport_error = exc
-                if attempt + 1 < self.max_attempts:
-                    time.sleep(0.5 * (2**attempt))
-                    continue
-                raise DandeliionAPIException(
+                failure = DandeliionAPIException(
                     "Could not communicate with the DandeLiion API.",
                     code="transport_error",
                     idempotency_key=idempotency_key,
-                ) from exc
+                )
+                if attempt + 1 == self.max_attempts:
+                    raise failure from exc
+                _wait_for_retry(failure, attempt, poll_wait)
+                continue
 
             if 300 <= response.status_code < 400:
                 response.close()
@@ -584,29 +889,13 @@ class Simulator:
                     )
                 return response
 
-            error = self._error_payload(response)
-            retryable = response.status_code in RETRYABLE_STATUSES
-            if submission and response.status_code == 409 and error["code"] == "submission_in_progress":
-                retryable = True
-            if error["code"] == "authorization_unknown":
-                retryable = False
-            if retryable and attempt + 1 < self.max_attempts:
-                delay = self._retry_after(response)
-                response.close()
-                time.sleep(delay if delay is not None else 0.5 * (2**attempt))
-                continue
-            response_error = self._exception_for_response(
-                response,
-                idempotency_key=idempotency_key,
-                parsed_error=error,
-            )
+            response_error = self._exception_for_response(response, idempotency_key=idempotency_key)
             response.close()
-            raise response_error
-        raise DandeliionAPIException(
-            "Could not communicate with the DandeLiion API.",
-            code="transport_error",
-            idempotency_key=idempotency_key,
-        ) from last_transport_error
+            in_progress = submission and response.status_code == 409 and response_error.code == "submission_in_progress"
+            if attempt + 1 == self.max_attempts or not (in_progress or self._is_transient(response_error)):
+                raise response_error
+            _wait_for_retry(response_error, attempt, poll_wait)
+        raise AssertionError("max_attempts must be positive")
 
     def submit(
         self,
@@ -672,8 +961,13 @@ class Simulator:
             idempotency_key=key,
             submission=True,
         )
+        # From here on the API has accepted the run and consumed a use. Whatever is
+        # wrong with the response, the error must carry the idempotency key (and the
+        # run ID when the body has one) so the caller can reattach or replay.
+        payload: Any = None
         try:
-            run = _validate_run(response.json(), collection_url=self.api_url)
+            payload = response.json()
+            run = _validate_run(payload, collection_url=self.api_url)
             location = response.headers.get("Location")
             if location:
                 expected_location = run["urls"]["self"]
@@ -683,7 +977,13 @@ class Simulator:
                 ).path.rstrip("/"):
                     raise DandeliionAPIException("The API returned an unexpected Location header.")
         except (TypeError, ValueError, requests.RequestException) as exc:
-            raise DandeliionAPIException("The API returned invalid run JSON.") from exc
+            raise DandeliionAPIException("The API returned invalid run JSON.", idempotency_key=key) from exc
+        except DandeliionAPIException as exc:
+            if exc.idempotency_key is None:
+                exc.idempotency_key = key
+            if exc.run_id is None:
+                exc.run_id = _accepted_run_id(payload)
+            raise
         finally:
             response.close()
 
@@ -697,12 +997,126 @@ class Simulator:
             solution.join()
         return solution
 
-    def _refresh(self, solution: Solution) -> str:
+    def list_runs(self, *, limit: int | None = None) -> Iterator[Solution]:
+        """Iterate over the runs owned by this simulator's token, newest first.
+
+        Runs are fetched page by page as the iterator is consumed. Each item
+        is a :class:`Solution` attached to its run, exactly as if it had been
+        returned by :meth:`submit`, except that its idempotency key is not
+        known. Listing consumes no token use.
+
+        Args:
+            limit: Maximum number of runs to return. ``None`` iterates over
+                every run whose metadata the API still retains.
+
+        Returns:
+            An iterator of solutions in the API's newest-first order.
+
+        Raises:
+            DandeliionInterfaceException: If ``limit`` is invalid.
+            DandeliionAPIException: If the simulator is offline, or when a
+                page cannot be retrieved or validated while iterating.
+
+        """
+        # Validate here rather than in the generator, so a bad call fails where it
+        # is made instead of on the first iteration.
+        if not self._online:
+            raise DandeliionAPIException("Cannot list runs through an offline Simulator. Provide api_url and api_key.")
+        if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or limit < 1):
+            raise DandeliionInterfaceException("limit must be a positive integer or None.")
+        return self._iter_runs(limit)
+
+    def _iter_runs(self, limit: int | None) -> Iterator[Solution]:
+        """Yield validated runs from successive cursor-paginated list pages."""
+        assert self.api_url is not None
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        yielded = 0
+        while True:
+            response = self._request(
+                "GET",
+                self.api_url,
+                expected_status={200},
+                params=[("cursor", cursor)] if cursor is not None else None,
+            )
+            try:
+                payload = _require_mapping(response.json(), "run list")
+            except (TypeError, ValueError, requests.RequestException) as exc:
+                raise DandeliionAPIException("The API returned invalid run list JSON.") from exc
+            finally:
+                response.close()
+            results = payload.get("results")
+            if not isinstance(results, list):
+                raise DandeliionAPIException("The API returned an invalid run list.")
+            for item in results:
+                # Listed runs get the same full validation as a submitted run,
+                # including their links, before a Solution is built from them.
+                run = _validate_run(item, collection_url=self.api_url)
+                yield Solution(sim=self, run=run, time_column="Time [s]")
+                yielded += 1
+                if limit is not None and yielded >= limit:
+                    return
+            cursor = _next_cursor(payload.get("next"), self.api_url)
+            if cursor is None:
+                return
+            # A cursor that comes back again would page forever; stop instead.
+            if cursor in seen_cursors:
+                raise DandeliionAPIException("The API returned a repeating pagination cursor.")
+            seen_cursors.add(cursor)
+
+    def attach(self, run_id: str | uuid.UUID) -> Solution:
+        """Return a solution for an existing run owned by this simulator's token.
+
+        Use this to pick up a run without a saved bundle, for example after
+        an error that carries ``run_id``, or in a new session. The API answers
+        "not found" both for unknown runs and for runs submitted with a
+        different token. Attaching consumes no token use.
+
+        Args:
+            run_id: UUID of the run, as a string or :class:`uuid.UUID`.
+
+        Returns:
+            A solution attached to the run. Its idempotency key is not known.
+
+        Raises:
+            DandeliionInterfaceException: If ``run_id`` is not a UUID.
+            DandeliionAPIException: If the simulator is offline, the run is
+                not found, or its metadata cannot be validated.
+
+        """
+        if not self._online:
+            raise DandeliionAPIException(
+                "Cannot attach to a run through an offline Simulator. Provide api_url and api_key."
+            )
+        try:
+            # Canonicalising locally means only a well-formed UUID is ever placed in
+            # the request path, and the response can be checked against it.
+            canonical = str(uuid.UUID(str(run_id)))
+        except ValueError as exc:
+            raise DandeliionInterfaceException("run_id must be a run UUID.") from exc
+        assert self.api_url is not None
+        try:
+            response = self._request("GET", f"{self.api_url}/{canonical}", expected_status={200})
+            try:
+                run = _validate_run(response.json(), collection_url=self.api_url, expected_id=canonical)
+            except (TypeError, ValueError, requests.RequestException) as exc:
+                raise DandeliionAPIException("The API returned invalid run JSON.") from exc
+            finally:
+                response.close()
+        except DandeliionAPIException as exc:
+            # Name the run in the error, as errors for an attached run do.
+            if exc.run_id is None:
+                exc.run_id = canonical
+            raise
+        return Solution(sim=self, run=run, time_column="Time [s]")
+
+    @_with_run_context
+    def _refresh(self, solution: Solution, *, poll_wait: _PollWait | None = None) -> str:
         """Refresh one solution's run metadata and return its status."""
         if not self._online:
             raise DandeliionAPIException("This incomplete solution is offline. Restore it with api_url and api_key.")
         url = solution._run["urls"]["self"]
-        response = self._request("GET", url, expected_status={200})
+        response = self._request("GET", url, expected_status={200}, poll_wait=poll_wait)
         try:
             run = _validate_run(
                 response.json(),
@@ -713,6 +1127,9 @@ class Simulator:
             raise DandeliionAPIException("The API returned invalid run JSON.") from exc
         finally:
             response.close()
+        # A validated answer is always kept, even one that arrives after a deadline:
+        # it is the newest known state of the run. Discarding it would report a
+        # finished run as a timeout. _join decides what an expired wait means.
         solution._set_run(run)
         return run["status"]
 
@@ -722,6 +1139,7 @@ class Simulator:
             return self._refresh(solution)
         return solution._run["status"]
 
+    @_with_run_context
     def _join(self, solution: Solution, timeout: float | None = None) -> None:
         """Poll a run with adaptive backoff until it becomes terminal."""
         if timeout is not None and (
@@ -737,22 +1155,47 @@ class Simulator:
             raise DandeliionAPIException(
                 "Cannot join an incomplete offline solution. Restore it with api_url and api_key."
             )
-        deadline = time.monotonic() + timeout if timeout is not None else None
+        wait = _PollWait(solution.run_id, timeout, self.poll_outage_tolerance)
         delay = self.poll_interval
         previous = solution._run["status"]
+        outage_logged = False
         while solution._run["status"] not in TERMINAL_STATUSES:
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise DandeliionTimeoutError(
-                        f"Run {solution.run_id} did not become terminal within {timeout} seconds.",
-                        code="join_timeout",
+            # Raises once a deadline has passed. A sleep that only reaches a deadline
+            # is still followed by its poll, so a wait always ends on a look at the run.
+            wait.pause(delay)
+            try:
+                current = self._refresh(solution, poll_wait=wait)
+            except DandeliionAPIException as exc:
+                # A deadline may already have expired inside the request loop.
+                # Propagate that exception once, with its original traceback.
+                if isinstance(exc, DandeliionTimeoutError) or exc is wait.last_error:
+                    raise
+                # A permanent error (such as 404) is this poll's answer however late it
+                # arrives, so a deadline error must never replace it.
+                if not self._is_transient(exc):
+                    raise
+                # The run keeps executing through a network or API blip, and one poll
+                # has only a few seconds of retries. Ride the outage out for up to the
+                # tolerance instead of abandoning the run.
+                wait.failed(exc)
+                remaining = wait.remaining(time.monotonic())
+                # Zero keeps the 2.0 behaviour: the first failed poll ends the wait.
+                if not self.poll_outage_tolerance:
+                    raise
+                if not outage_logged:
+                    # Say once per outage why the wait is taking longer; never per poll.
+                    logger.warning(
+                        "Status polling for run %s is failing (%s); retrying for up to %.0f seconds.",
+                        solution.run_id,
+                        exc.code or exc.status_code,
+                        remaining,
                     )
-                sleep_for = min(delay, remaining)
-            else:
-                sleep_for = delay
-            time.sleep(sleep_for)
-            current = self._refresh(solution)
+                    outage_logged = True
+                # Back off fully while the API is unreachable, or for longer if it asked.
+                delay = self.max_poll_interval
+                continue
+            wait.recovered()
+            outage_logged = False
             delay = self.poll_interval if current != previous else min(delay * 1.5, self.max_poll_interval)
             previous = current
 
@@ -772,6 +1215,7 @@ class Simulator:
                 code="result_not_available",
             )
 
+    @_with_run_context
     def _fetch_fields(self, solution: Solution, fields: list[str]) -> dict[str, np.ndarray]:
         """Stream and parse only the requested result fields."""
         if not self._online:
@@ -803,6 +1247,7 @@ class Simulator:
             raise DandeliionAPIException(f"The API omitted selected result fields: {missing}.")
         return found
 
+    @_with_run_context
     def _get_log(self, solution: Solution) -> str:
         """Append incremental log pages and return all cached log text."""
         if not self._online:
@@ -848,6 +1293,7 @@ class Simulator:
             if eof or next_offset == previous_offset:
                 return solution._log
 
+    @_with_run_context
     def _cancel(self, solution: Solution) -> str:
         """Request cancellation and cache the validated resulting run state."""
         if not self._online:
@@ -872,9 +1318,18 @@ class Simulator:
         solution._set_run(run)
         return run["status"]
 
-    def _copy_bundle(self, source: Path, target: Path) -> None:
-        """Atomically copy an existing offline bundle to another path."""
+    def _copy_bundle(self, solution: Solution, target: Path) -> None:
+        """Atomically copy a restored bundle after validating the local result.
+
+        A ``DandeliionAPIException`` always means the backing file is unusable:
+        it cannot be read, or it no longer holds this run's result. A destination
+        that cannot be written raises ``OSError`` instead, so the caller can tell
+        a lost bundle from a failed save.
+        """
+        source = solution._bundle_path
+        assert source is not None
         if source.resolve() == target.resolve():
+            _validate_bundle_copy(source, solution)
             return
         temporary: Path | None = None
         try:
@@ -886,25 +1341,52 @@ class Simulator:
                 suffix=".tmp",
             ) as destination:
                 temporary = Path(destination.name)
-                with source.open("rb") as input_file:
-                    shutil.copyfileobj(input_file, destination, DOWNLOAD_CHUNK_SIZE)
+                # closing() releases the backing file as soon as the copy ends,
+                # including when writing the destination fails part-way.
+                with contextlib.closing(_bundle_chunks(source)) as chunks:
+                    for chunk in chunks:
+                        destination.write(chunk)
                 destination.flush()
                 os.fsync(destination.fileno())
+            # The source path can be reused after restore. Check the exact bytes
+            # we are about to publish before replacing a previous backup.
+            _validate_bundle_copy(temporary, solution)
             os.replace(temporary, target)
             temporary = None
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
+    @_with_run_context
     def _dump(self, solution: Solution, filepath: str | Path) -> None:
         """Atomically write solution metadata and any available streamed result."""
         target = Path(filepath)
         if not target.parent.exists():
             raise DandeliionInterfaceException("The destination directory does not exist.")
 
-        if not self._online and solution._bundle_path is not None and solution._local_result:
-            self._copy_bundle(solution._bundle_path, target)
-            return
+        # A restored bundle that holds a complete result is self-contained, so
+        # re-saving it is a local copy whether or not the simulator is online.
+        # Downloading it again (as an online simulator used to) fails once the API
+        # has expired the artifact, although nothing is missing locally.
+        if solution._bundle_path is not None and solution._local_result:
+            try:
+                self._copy_bundle(solution, target)
+            except DandeliionAPIException as exc:
+                # The backing file was deleted, replaced or damaged after restore().
+                # Offline there is no other copy, so that is the error to report.
+                # Online the API can still serve the result, and client 2.0 always
+                # downloaded it here: do the same rather than fail a save that can
+                # succeed. The download below uses this run's own result URL, so it
+                # cannot pick up another run's data.
+                if not self._online:
+                    raise
+                logger.warning(
+                    "The local bundle for run %s cannot be copied (%s); downloading the result again.",
+                    solution.run_id,
+                    exc.message,
+                )
+            else:
+                return
 
         if self._online and solution._run["status"] not in TERMINAL_STATUSES:
             try:
@@ -1054,6 +1536,10 @@ class Simulator:
         are supplied explicitly; persisted data never selects the destination
         to which a credential is sent.
 
+        Result fields are read from ``filepath`` on demand, so the file must
+        stay in place while the solution is in use. Reading a field raises an
+        error if the file has since been replaced by another run's bundle.
+
         Args:
             filepath: Path to a client 2.0 solution bundle.
             api_key: API token used to reconnect an incomplete bundle. Must be
@@ -1078,9 +1564,16 @@ class Simulator:
             raise DandeliionInterfaceException(f"Restore file does not exist: {path}")
         bundle_format = _bundle_item(path, "format")
         bundle_version = _bundle_item(path, "format_version")
-        if bundle_format != BUNDLE_FORMAT or bundle_version != BUNDLE_VERSION:
+        if bundle_format != BUNDLE_FORMAT:
             raise DandeliionInterfaceException(
-                "Unsupported v1 restore format. DandeLiion client 2.0 restores only v2 bundles."
+                "Unsupported v1 restore format. DandeLiion client 2.x restores only v2 bundles."
+            )
+        if bundle_version != BUNDLE_VERSION:
+            # This is a client bundle, just not one this release understands. Calling
+            # it a v1 file would send the user looking for the wrong problem.
+            raise DandeliionInterfaceException(
+                f"Unsupported solution bundle version {bundle_version!r}. "
+                f"This client restores only version {BUNDLE_VERSION} bundles."
             )
         run_payload = _bundle_item(path, "run")
         client_payload = _require_mapping(_bundle_item(path, "client"), "bundle client metadata")
@@ -1107,6 +1600,11 @@ class Simulator:
         )
         if has_result and run["status"] != "succeeded":
             raise DandeliionAPIException("The restore bundle contains a result for a run that did not succeed.")
+        if has_result and run["artifacts"]["completion_status"] is None:
+            # Bundles written by client 2.0.0 have no completion status in their run
+            # metadata, but the saved result Header does. Recover it so a partial
+            # result stays detectable offline.
+            run["artifacts"]["completion_status"] = _bundle_header_completion(path)
         solution = Solution(
             sim=sim,
             run=run,
