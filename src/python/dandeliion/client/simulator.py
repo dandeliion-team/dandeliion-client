@@ -5,17 +5,17 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import functools
 import json
 import logging
 import math
 import os
 import re
-import shutil
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Concatenate, ParamSpec, TypeVar
 from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
@@ -463,6 +463,19 @@ def _validate_bundle_copy(filepath: Path, solution: Solution) -> None:
     ):
         raise DandeliionAPIException("The source bundle no longer matches the restored result metadata.")
     _validate_streamed_bundle_result(filepath, fields)
+
+
+def _bundle_chunks(source: Path) -> Generator[bytes, None, None]:
+    """Yield a restored bundle's bytes, reporting a backing file that cannot be read."""
+    # Only failures of the backing file are converted here. The caller writes the
+    # chunks itself, so an error on the destination side stays an OSError and is
+    # never mistaken for a lost bundle.
+    try:
+        with source.open("rb") as handle:
+            while chunk := handle.read(DOWNLOAD_CHUNK_SIZE):
+                yield chunk
+    except OSError as exc:
+        raise DandeliionAPIException("The restored bundle file can no longer be read.") from exc
 
 
 class _PollWait:
@@ -1273,7 +1286,13 @@ class Simulator:
         return run["status"]
 
     def _copy_bundle(self, solution: Solution, target: Path) -> None:
-        """Atomically copy a restored bundle after validating the local result."""
+        """Atomically copy a restored bundle after validating the local result.
+
+        A ``DandeliionAPIException`` always means the backing file is unusable:
+        it cannot be read, or it no longer holds this run's result. A destination
+        that cannot be written raises ``OSError`` instead, so the caller can tell
+        a lost bundle from a failed save.
+        """
         source = solution._bundle_path
         assert source is not None
         if source.resolve() == target.resolve():
@@ -1289,8 +1308,11 @@ class Simulator:
                 suffix=".tmp",
             ) as destination:
                 temporary = Path(destination.name)
-                with source.open("rb") as input_file:
-                    shutil.copyfileobj(input_file, destination, DOWNLOAD_CHUNK_SIZE)
+                # closing() releases the backing file as soon as the copy ends,
+                # including when writing the destination fails part-way.
+                with contextlib.closing(_bundle_chunks(source)) as chunks:
+                    for chunk in chunks:
+                        destination.write(chunk)
                 destination.flush()
                 os.fsync(destination.fileno())
             # The source path can be reused after restore. Check the exact bytes
@@ -1314,8 +1336,24 @@ class Simulator:
         # Downloading it again (as an online simulator used to) fails once the API
         # has expired the artifact, although nothing is missing locally.
         if solution._bundle_path is not None and solution._local_result:
-            self._copy_bundle(solution, target)
-            return
+            try:
+                self._copy_bundle(solution, target)
+            except DandeliionAPIException as exc:
+                # The backing file was deleted, replaced or damaged after restore().
+                # Offline there is no other copy, so that is the error to report.
+                # Online the API can still serve the result, and client 2.0 always
+                # downloaded it here: do the same rather than fail a save that can
+                # succeed. The download below uses this run's own result URL, so it
+                # cannot pick up another run's data.
+                if not self._online:
+                    raise
+                logger.warning(
+                    "The local bundle for run %s cannot be copied (%s); downloading the result again.",
+                    solution.run_id,
+                    exc.message,
+                )
+            else:
+                return
 
         if self._online and solution._run["status"] not in TERMINAL_STATUSES:
             try:

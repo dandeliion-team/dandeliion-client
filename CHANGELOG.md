@@ -26,7 +26,10 @@ All notable changes to this project will be documented in this file.
   limit; the poll that is due when the limit is reached still runs once
 - `key in solution` checks the result field catalog without downloading data
 - `dump()` on a solution restored from a complete bundle validates the local
-  copy before replacing the destination and skips a second download
+  copy before replacing the destination and skips a second download; if the
+  bundle file was deleted, replaced or damaged, a solution restored with
+  credentials still downloads the result, and one restored without them raises
+  `DandeliionAPIException` (a deleted file used to raise `FileNotFoundError`)
 - API validation errors are reported with their real code and message
 - Clearer errors for unsupported bundle versions and for finished runs that
   have no result

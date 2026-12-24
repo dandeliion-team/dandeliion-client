@@ -550,7 +550,10 @@ restore files.
 A bundle keeps the result's completion status, so a restored partial result is
 still reported as partial. Saving a solution restored from a complete bundle
 copies that bundle locally. The client checks the run ID, metadata and result
-structure before replacing the destination.
+structure before replacing the destination. If the bundle file has since been
+deleted, replaced or damaged, a solution restored with `api_url` and `api_key`
+downloads the result again, and one restored without them raises
+`DandeliionAPIException`.
 
 Because fields are read from the bundle on demand, keep the file in place
 while its restored solution is in use. If the file is replaced by another

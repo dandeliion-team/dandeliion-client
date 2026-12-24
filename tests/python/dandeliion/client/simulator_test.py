@@ -1976,7 +1976,7 @@ def test_restore_names_unsupported_bundle_versions(tmp_path):
     ],
 )
 def test_restored_bundle_copy_rejects_changed_source(tmp_path, damage):
-    """Keep a good destination intact if the backing file was replaced or damaged."""
+    """Keep a good destination intact if an offline backing file was replaced or damaged."""
     source = tmp_path / "latest.json"
     target = tmp_path / "backup.json"
     bundle = {
@@ -1990,7 +1990,9 @@ def test_restored_bundle_copy_rejects_changed_source(tmp_path, damage):
     original = json.dumps(bundle).encode()
     source.write_bytes(original)
     target.write_bytes(original)
-    restored = Simulator.restore(source, api_url=API_ROOT, api_key=TOKEN)
+    # Restored without credentials there is no other copy of the result, so a
+    # changed backing file can only be reported.
+    restored = Simulator.restore(source)
     session = FakeSession()
     restored._sim._session = session
 
@@ -2065,3 +2067,159 @@ def test_restored_solution_does_not_read_another_runs_bundle(tmp_path, online):
     replaced = Simulator.restore(path)
     assert replaced.run_id == other["run"]["id"]
     assert replaced["Voltage [V]"].tolist() == [3.0]
+
+
+RESTORED_RESULT = {"Solution": {"Time [s]": [0], "Voltage [V]": [4.2]}}
+
+
+def restored_bundle():
+    """Return a complete bundle for RUN_ID as restore() expects it."""
+    return {
+        "format": "dandeliion-client-solution",
+        "format_version": 2,
+        "run": {key: value for key, value in run_payload("succeeded").items() if key != "urls"},
+        "client": {"idempotency_key": "restore-key-001", "log_offset": 0},
+        "log": "",
+        "result": deepcopy(RESTORED_RESULT),
+    }
+
+
+def result_download():
+    """Return the API responses for one log refresh and one full-result download."""
+    return (
+        FakeResponse(
+            status_code=200,
+            json_data={"offset": 0, "next_offset": 0, "eof": True, "text": ""},
+        ),
+        FakeResponse(
+            status_code=200,
+            json_data=RESTORED_RESULT,
+            headers={"Content-Type": "application/json"},
+        ),
+    )
+
+
+def spoil(source, damage):
+    """Make a restored solution's backing file unusable and return its new bytes."""
+    if damage == "deleted":
+        source.unlink()
+        return None
+    other = restored_bundle()
+    if damage == "different_run":
+        other["run"]["id"] = str(uuid.uuid4())
+        other["result"]["Solution"]["Voltage [V]"] = [3.0]
+    changed = json.dumps(other).encode()
+    if damage == "truncated":
+        changed = changed[:-1]
+    source.write_bytes(changed)
+    return changed
+
+
+@pytest.mark.parametrize("damage", ["deleted", "different_run", "truncated"])
+@pytest.mark.parametrize("onto_source", [False, True])
+def test_online_restored_dump_downloads_again_when_the_bundle_is_unusable(tmp_path, caplog, damage, onto_source):
+    """Save an online restored solution from the API once its local bundle is lost."""
+    source = tmp_path / "latest.json"
+    target = tmp_path / "backup.json"
+    source.write_text(json.dumps(restored_bundle()))
+    restored = Simulator.restore(source, api_url=API_ROOT, api_key=TOKEN)
+    changed = spoil(source, damage)
+    session = FakeSession(*result_download())
+    restored._sim._session = session
+    destination = source if onto_source else target
+
+    # Client 2.0 saved this solution from the API. A lost local copy must not
+    # turn that into a failure while the API can still serve the result.
+    with caplog.at_level(logging.WARNING, logger="dandeliion.client.simulator"):
+        restored.dump(destination)
+
+    base = f"{RUNS_URL}/{RUN_ID}"
+    assert [(method, url) for method, url, _ in session.calls] == [("GET", f"{base}/log"), ("GET", f"{base}/result")]
+    # The new bundle holds this run's data, not what the backing file held.
+    saved = Simulator.restore(destination)
+    assert saved.run_id == RUN_ID
+    assert saved["Voltage [V]"].tolist() == [4.2]
+    if not onto_source and changed is not None:
+        assert source.read_bytes() == changed
+    assert not list(tmp_path.glob(".*.tmp"))
+    # The fallback is announced, naming the run but neither the token nor a path.
+    fallback_warnings = [record.getMessage() for record in caplog.records if "downloading" in record.getMessage()]
+    assert len(fallback_warnings) == 1
+    assert RUN_ID in fallback_warnings[0]
+    assert TOKEN not in caplog.text
+    assert str(tmp_path) not in caplog.text
+
+
+def test_online_restored_dump_keeps_the_destination_when_the_download_fails(tmp_path):
+    """Leave the destination alone when neither the local bundle nor the API gives the result."""
+    source = tmp_path / "latest.json"
+    target = tmp_path / "backup.json"
+    original = json.dumps(restored_bundle()).encode()
+    source.write_bytes(original)
+    target.write_bytes(original)
+    restored = Simulator.restore(source, api_url=API_ROOT, api_key=TOKEN)
+    changed = spoil(source, "different_run")
+    log_page, _ = result_download()
+    session = FakeSession(
+        log_page,
+        # The API no longer serves the result either (a permanent refusal).
+        FakeResponse(
+            status_code=403,
+            json_data={"error": {"code": "permission_denied", "message": "Not allowed."}},
+        ),
+    )
+    restored._sim._session = session
+
+    with pytest.raises(DandeliionAPIException) as raised:
+        restored.dump(target)
+
+    # The API's answer is the error, labelled with the run it concerns.
+    assert raised.value.status_code == 403
+    assert raised.value.run_id == RUN_ID
+    assert target.read_bytes() == original
+    assert source.read_bytes() == changed
+    assert set(tmp_path.iterdir()) == {source, target}
+
+
+@pytest.mark.parametrize("onto_source", [False, True])
+def test_offline_restored_dump_reports_a_missing_bundle(tmp_path, onto_source):
+    """Report a deleted backing file as a client error that names the run."""
+    source = tmp_path / "latest.json"
+    target = tmp_path / "backup.json"
+    source.write_text(json.dumps(restored_bundle()))
+    restored = Simulator.restore(source)
+    source.unlink()
+
+    # Without credentials the result cannot be fetched again, so this stays an
+    # error, raised as the client's own exception type like other bundle faults.
+    with pytest.raises(DandeliionAPIException) as raised:
+        restored.dump(source if onto_source else target)
+
+    assert raised.value.run_id == RUN_ID
+    assert raised.value.idempotency_key == "restore-key-001"
+    if not onto_source:
+        assert "can no longer be read" in str(raised.value)
+        assert isinstance(raised.value.__cause__, FileNotFoundError)
+    assert not list(tmp_path.iterdir())
+
+
+def test_restored_dump_does_not_download_when_the_destination_cannot_be_written(tmp_path, monkeypatch):
+    """Do not mistake a failed save for a lost bundle and start a download."""
+    source = tmp_path / "latest.json"
+    original = json.dumps(restored_bundle()).encode()
+    source.write_bytes(original)
+    restored = Simulator.restore(source, api_url=API_ROOT, api_key=TOKEN)
+    session = FakeSession()
+    restored._sim._session = session
+
+    def refuse(*args, **kwargs):
+        raise PermissionError("read-only destination")
+
+    monkeypatch.setattr("dandeliion.client.simulator.tempfile.NamedTemporaryFile", refuse)
+
+    # The backing file is fine, so the API would give nothing the copy lacks.
+    with pytest.raises(PermissionError):
+        restored.dump(tmp_path / "backup.json")
+
+    assert not session.calls
+    assert source.read_bytes() == original

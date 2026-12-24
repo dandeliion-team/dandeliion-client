@@ -421,6 +421,9 @@ class Solution(Mapping[str, np.ndarray]):
 
         A solution restored from a bundle that already holds its complete
         result is saved by copying that bundle, without contacting the API.
+        If that file has since been deleted, replaced or damaged, a solution
+        restored with credentials downloads the result again, and an offline
+        one raises an error.
 
         Args:
             filepath: Destination file. Its parent directory must already
