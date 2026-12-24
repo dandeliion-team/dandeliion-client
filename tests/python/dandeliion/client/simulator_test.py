@@ -1253,11 +1253,13 @@ def poll_clock(monkeypatch):
 
     class Clock:
         now = 0.0
+        tick = 0.0
 
         def __init__(self):
             self.sleeps = []
 
         def monotonic(self):
+            self.now += self.tick
             return self.now
 
         def sleep(self, delay):
@@ -1487,6 +1489,37 @@ def test_join_never_polls_earlier_than_the_server_asked(poll_clock, retry_after,
     # Either way the wait sleeps to the end of the 5-second tolerance, not beyond it.
     assert poll_clock.sleeps == [1, 5]
     assert len(session.calls) == (3 if polled_again else 2)
+
+
+@pytest.mark.parametrize("max_attempts", [1, 3], ids=["next-poll", "within-poll"])
+@pytest.mark.parametrize("retry_after", [5, 6])
+def test_join_compares_retry_after_and_tolerance_from_the_same_failure(poll_clock, max_attempts, retry_after):
+    """Allow a retry exactly at the outage deadline despite time spent handling the failure."""
+    # Advance between clock reads so the remaining budget has shrunk by the time
+    # the client starts sleeping. Retry-After runs from the failure, too.
+    poll_clock.tick = 0.001
+    busy = unavailable()
+    busy.headers["Retry-After"] = str(retry_after)
+    session = FakeSession(
+        FakeResponse(status_code=202, json_data=run_payload()),
+        busy,
+        FakeResponse(json_data=run_payload("succeeded")),
+    )
+    simulator = Simulator(API_ROOT, TOKEN, max_attempts=max_attempts, poll_outage_tolerance=5, _session=session)
+    solution = simulator.submit({}, is_blocking=False)
+
+    if retry_after == 5:
+        solution.join()
+        assert solution.status == "succeeded"
+        assert len(session.calls) == 3
+    else:
+        with pytest.raises(DandeliionAPIException) as raised:
+            solution.join()
+        assert raised.value.status_code == 503
+        assert len(session.calls) == 2
+    # The initial poll takes one second. Both paths then wait the full five
+    # seconds from the failure, allowing for a few clock ticks of overhead.
+    assert 6 <= poll_clock.now < 6.01
 
 
 def test_join_respects_retry_after_on_last_attempt(poll_clock):
@@ -1961,6 +1994,21 @@ def test_restore_names_unsupported_bundle_versions(tmp_path):
         Simulator.restore(legacy)
 
 
+INVALID_FIELD_ARRAYS = {
+    "null": [None],
+    "boolean": [1, True],
+    "string": [["4.2"]],
+    "object": [{"value": 4.2}],
+    "oversized_integer": [10**315],
+    "ragged_rows": [[1], [2, 3]],
+    "ragged_planes": [[[1], [2]], [[3]]],
+    "unequal_depth": [[1], [[2]]],
+    "mixed_scalar_first": [1, [2]],
+    "mixed_array_first": [[1], 2],
+    "uneven_empty": [[], [1]],
+}
+
+
 @pytest.mark.parametrize(
     "damage",
     [
@@ -1973,6 +2021,7 @@ def test_restore_names_unsupported_bundle_versions(tmp_path):
         "wrong_fields",
         "scalar",
         "truncated",
+        *INVALID_FIELD_ARRAYS,
     ],
 )
 def test_restored_bundle_copy_rejects_changed_source(tmp_path, damage):
@@ -2012,6 +2061,8 @@ def test_restored_bundle_copy_rejects_changed_source(tmp_path, damage):
         del bundle["result"]["Solution"]["Voltage [V]"]
     elif damage == "scalar":
         bundle["result"]["Solution"]["Time [s]"] = 0
+    elif damage in INVALID_FIELD_ARRAYS:
+        bundle["result"]["Solution"]["Voltage [V]"] = INVALID_FIELD_ARRAYS[damage]
     changed = json.dumps(bundle).encode()
     if damage == "truncated":
         changed = changed[:-1]
@@ -2084,7 +2135,7 @@ def restored_bundle():
     }
 
 
-def result_download():
+def result_download(*, result=None):
     """Return the API responses for one log refresh and one full-result download."""
     return (
         FakeResponse(
@@ -2093,10 +2144,46 @@ def result_download():
         ),
         FakeResponse(
             status_code=200,
-            json_data=RESTORED_RESULT,
+            json_data=RESTORED_RESULT if result is None else result,
             headers={"Content-Type": "application/json"},
         ),
     )
+
+
+@pytest.mark.parametrize("damage", INVALID_FIELD_ARRAYS)
+def test_dump_rejects_invalid_downloaded_arrays(tmp_path, damage):
+    """Leave the old bundle intact if a fresh download contains an unusable field."""
+    target = tmp_path / "backup.json"
+    original = json.dumps(restored_bundle()).encode()
+    target.write_bytes(original)
+    result = deepcopy(RESTORED_RESULT)
+    result["Solution"]["Voltage [V]"] = INVALID_FIELD_ARRAYS[damage]
+    accepted = FakeResponse(status_code=202, json_data=run_payload("succeeded"))
+    session = FakeSession(accepted, *result_download(result=result))
+    solution = Simulator(API_ROOT, TOKEN, _session=session).submit({}, is_blocking=False)
+
+    with pytest.raises(DandeliionAPIException) as raised:
+        solution.dump(target)
+    assert raised.value.run_id == RUN_ID
+    assert not session.events
+    assert target.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("shape", [(0,), (2, 0), (3,), (2, 3), (2, 3, 4), (2, 1, 3, 4)])
+def test_dump_preserves_rectangular_result_arrays(tmp_path, shape):
+    """Accept empty arrays and numeric fields with multiple dimensions."""
+    values = np.arange(np.prod(shape)).reshape(shape) / 10
+    bundle = restored_bundle()
+    bundle["result"]["Solution"]["Voltage [V]"] = values.tolist()
+    source = tmp_path / "source.json"
+    source.write_text(json.dumps(bundle))
+    target = tmp_path / "backup.json"
+
+    Simulator.restore(source).dump(target)
+
+    assert target.read_bytes() == source.read_bytes()
+    np.testing.assert_array_equal(Simulator.restore(target)["Voltage [V]"], values)
 
 
 def spoil(source, damage):
@@ -2108,6 +2195,8 @@ def spoil(source, damage):
     if damage == "different_run":
         other["run"]["id"] = str(uuid.uuid4())
         other["result"]["Solution"]["Voltage [V]"] = [3.0]
+    elif damage in INVALID_FIELD_ARRAYS:
+        other["result"]["Solution"]["Voltage [V]"] = INVALID_FIELD_ARRAYS[damage]
     changed = json.dumps(other).encode()
     if damage == "truncated":
         changed = changed[:-1]
@@ -2115,7 +2204,7 @@ def spoil(source, damage):
     return changed
 
 
-@pytest.mark.parametrize("damage", ["deleted", "different_run", "truncated"])
+@pytest.mark.parametrize("damage", ["deleted", "different_run", "truncated", "null", "ragged_rows"])
 @pytest.mark.parametrize("onto_source", [False, True])
 def test_online_restored_dump_downloads_again_when_the_bundle_is_unusable(tmp_path, caplog, damage, onto_source):
     """Save an online restored solution from the API once its local bundle is lost."""

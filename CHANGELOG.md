@@ -21,15 +21,14 @@ All notable changes to this project will be documented in this file.
 - `join()` and blocking `solve()`/`submit()` keep polling through API outages
   for up to `poll_outage_tolerance` seconds (300 by default) instead of failing
   on the first unreachable poll; set it to `0` for the previous behaviour
-- `join(timeout=...)` also limits the retries and the read timeout of its
-  status polls, so an unresponsive API no longer holds a wait far beyond its
-  limit; the poll that is due when the limit is reached still runs once
+- `join(timeout=...)` also limits retries and read timeouts. A final poll can
+  run when the wait or outage limit is reached, including when the server's
+  `Retry-After` delay ends exactly at that limit
 - `key in solution` checks the result field catalog without downloading data
-- `dump()` on a solution restored from a complete bundle validates the local
-  copy before replacing the destination and skips a second download; if the
-  bundle file was deleted, replaced or damaged, a solution restored with
-  credentials still downloads the result, and one restored without them raises
-  `DandeliionAPIException` (a deleted file used to raise `FileNotFoundError`)
+- `dump()` copies a valid local bundle without a second download. If the file
+  was deleted, replaced or damaged, a solution restored with credentials
+  downloads the result again. Offline it raises `DandeliionAPIException`
+  (a deleted file used to raise `FileNotFoundError`)
 - API validation errors are reported with their real code and message
 - Clearer errors for unsupported bundle versions and for finished runs that
   have no result
@@ -39,10 +38,13 @@ All notable changes to this project will be documented in this file.
 - Drive cycles built from integer NumPy arrays are no longer rejected as
   invalid JSON
 - Errors raised after an accepted submission keep its idempotency key
+- `dump()` checks copied and downloaded result fields for nonnumeric values
+  and ragged arrays before replacing an existing backup
 - A restored solution no longer returns another run's data when its bundle
   file is replaced after `restore()`; reading a field then raises an error
 - The production smoke workflow points at the moved example BPX file
-- The power drive-cycle example in the README no longer raises `TypeError`
+- The README power drive-cycle example uses watts and applies the negative
+  discharge sign once, fixing both the sign reversal and the `TypeError`
 - `Experiment` is listed among the package's public names
 
 ## [2.0.0]

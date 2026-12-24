@@ -21,6 +21,27 @@ SELECTED_RESULT = b'{"Solution":{"Time [s]":[0,1],"Voltage [V]":[4.2,4.1]}}'
 FULL_RESULT = b'{"Header":{"Completion status":"complete"},"Solution":{"Time [s]":[0,1],"Voltage [V]":[4.2,4.1]}}'
 
 
+@pytest.mark.parametrize(
+    ("field", "filename"),
+    [("Current [A]", "examples/drive_cycles/US06.csv"), ("Power [W]", "power.csv")],
+)
+def test_readme_drive_cycle_signs(tmp_path, monkeypatch, field, filename):
+    """Run the README examples with positive discharge and negative charge in the CSV."""
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    examples = re.findall(r"```python\n(.*?)```", readme, re.DOTALL)
+    loader = next(block for block in examples if "def load_drive_cycle(" in block)
+    example = next(block for block in examples if "Time series input" in block and field in block)
+
+    # Supply only the file for this quantity, so the power example cannot reuse the current profile.
+    monkeypatch.chdir(tmp_path)
+    csv = tmp_path / filename
+    csv.parent.mkdir(parents=True, exist_ok=True)
+    csv.write_text("0,10\n1,-4\n2,0\n")
+    extra_params = {}
+    exec(loader + "\n" + example, {"extra_params": extra_params})
+    assert extra_params["Time series input"] == {"Time [s]": [0, 1, 2], field: [-10, 4, 0]}
+
+
 def load_smoke_script():
     """Import the smoke script as a module without running it."""
     spec = importlib.util.spec_from_file_location("production_smoke", SMOKE_SCRIPT)

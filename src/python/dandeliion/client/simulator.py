@@ -401,6 +401,42 @@ def _result_array(value: Any, label: str) -> np.ndarray:
     return array
 
 
+def _validate_streamed_field(events: Iterator[tuple[str, str, Any]], field: str) -> None:
+    """Consume one rectangular numeric array without materialising its values."""
+    first = next(events, None)
+    if first is None or first[1] != "start_array":
+        raise DandeliionAPIException(f"The full result field '{field}' is not a JSON array.")
+
+    # Each open array records its length and the shape of its first element.
+    # Scalars have shape (), so mixing scalars and nested arrays also fails.
+    stack: list[tuple[int, tuple[int, ...] | None]] = [(0, None)]
+    for _, event, value in events:
+        if event == "start_array":
+            stack.append((0, None))
+            continue
+        if event == "end_array":
+            length, child_shape = stack.pop()
+            if not stack:
+                return
+            shape = (length, *(child_shape or ()))
+        else:
+            # The Python ijson backend can emit integers too large for a
+            # numeric NumPy dtype or even for conversion by math.isfinite.
+            if event != "number":
+                raise DandeliionAPIException(f"The full result field '{field}' contains nonnumeric data.")
+            if isinstance(value, int) and not -(2**63) <= value < 2**64:
+                raise DandeliionAPIException(f"The full result field '{field}' has an out-of-range integer.")
+            if not math.isfinite(value):
+                raise DandeliionAPIException(f"The full result field '{field}' must contain only finite numbers.")
+            shape = ()
+
+        length, expected_shape = stack[-1]
+        if expected_shape is not None and shape != expected_shape:
+            raise DandeliionAPIException(f"The full result field '{field}' is not a rectangular array.")
+        stack[-1] = (length + 1, shape)
+    raise DandeliionAPIException(f"The full result field '{field}' is incomplete.")
+
+
 def _validate_streamed_bundle_result(filepath: Path, expected_fields: list[str]) -> None:
     """Incrementally validate a bundle's result and its ordered field names."""
     result_started = False
@@ -409,14 +445,10 @@ def _validate_streamed_bundle_result(filepath: Path, expected_fields: list[str])
     solution_finished = False
     fields: list[str] = []
     field_set: set[str] = set()
-    pending_field: str | None = None
     try:
         with filepath.open("rb") as handle:
-            for prefix, event, value in ijson.parse(handle, use_float=True):
-                if pending_field is not None:
-                    if event != "start_array":
-                        raise DandeliionAPIException(f"The full result field '{pending_field}' is not a JSON array.")
-                    pending_field = None
+            events = iter(ijson.parse(handle, use_float=True))
+            for prefix, event, value in events:
                 if prefix == "result" and event == "start_map":
                     if result_started:
                         raise DandeliionAPIException("The full result contains duplicate result objects.")
@@ -432,7 +464,7 @@ def _validate_streamed_bundle_result(filepath: Path, expected_fields: list[str])
                         raise DandeliionAPIException(f"The full result contains duplicate field '{value}'.")
                     field_set.add(value)
                     fields.append(value)
-                    pending_field = value
+                    _validate_streamed_field(events, value)
                 elif prefix == "result.Solution" and event == "end_map":
                     solution_finished = True
     except DandeliionAPIException:
@@ -492,23 +524,30 @@ class _PollWait:
         self.tolerance = tolerance
         self.deadline = time.monotonic() + timeout if timeout is not None else math.inf
         self.outage_deadline = math.inf
+        self.retry_at = -math.inf
         self.last_error: DandeliionAPIException | None = None
 
     def failed(self, error: DandeliionAPIException) -> None:
         """Start timing a continuous outage on its first failed attempt."""
+        # Count Retry-After and the outage from the same instant. If the two are
+        # equal, time spent handling this failure must not rule out the last poll.
+        now = time.monotonic()
+        self.retry_at = now + (error.retry_after or 0.0)
         # Zero preserves the ordinary retry policy for a single poll.
         if self.tolerance and self.last_error is None:
-            self.outage_deadline = time.monotonic() + self.tolerance
+            self.outage_deadline = now + self.tolerance
         self.last_error = error
 
     def recovered(self) -> None:
         """A successful poll ends the outage without extending the caller's wait."""
         self.outage_deadline = math.inf
+        self.retry_at = -math.inf
         self.last_error = None
 
-    def _left(self) -> float:
-        """Return the seconds until the earlier deadline, negative once it has passed."""
-        return min(self.deadline, self.outage_deadline) - time.monotonic()
+    @property
+    def _end(self) -> float:
+        """Return the earlier of the caller's deadline and the outage deadline."""
+        return min(self.deadline, self.outage_deadline)
 
     def _expired(self) -> DandeliionAPIException:
         """Return the error for whichever deadline ends the wait."""
@@ -520,26 +559,24 @@ class _PollWait:
             code="join_timeout",
         )
 
-    def remaining(self) -> float:
+    def remaining(self, now: float) -> float:
         """Return the remaining seconds or raise the error for the earlier deadline."""
-        remaining = self._left()
+        remaining = self._end - now
         if remaining > 0:
             return remaining
         raise self._expired()
 
-    def pause(self, delay: float, *, not_before: float = 0.0) -> None:
-        """Sleep before the next attempt without outlasting either deadline.
-
-        ``not_before`` is the minimum pause the server asked for (Retry-After).
-        """
-        remaining = self.remaining()
-        time.sleep(min(delay, remaining))
+    def pause(self, delay: float) -> None:
+        """Wait for both the local backoff and Retry-After, up to the earlier deadline."""
+        now = time.monotonic()
+        remaining = self.remaining(now)
+        time.sleep(min(max(delay, self.retry_at - now), remaining))
         # Sleeping up to a deadline and then giving up without looking would turn a
         # short timeout or tolerance into a plain delay: the caller would never see
         # that the run had finished or that the API was back. So the attempt that is
         # due now still runs. The exception is a server that asked for a longer pause
         # than the wait had left: a request now would ignore its Retry-After.
-        if not_before > remaining:
+        if self.retry_at > self._end:
             raise self._expired()
 
     def attempt_timeout(self, timeout: tuple[float, float]) -> tuple[float, float]:
@@ -548,7 +585,7 @@ class _PollWait:
         # at a deadline must still be able to finish. That floor also bounds how far a
         # hanging API can carry a wait past its limit (about twice the connect timeout).
         connect, read = timeout
-        return connect, min(read, max(self._left(), connect))
+        return connect, min(read, max(self._end - time.monotonic(), connect))
 
 
 def _wait_for_retry(error: DandeliionAPIException, attempt: int, poll_wait: _PollWait | None) -> None:
@@ -558,9 +595,9 @@ def _wait_for_retry(error: DandeliionAPIException, attempt: int, poll_wait: _Pol
         time.sleep(delay)
         return
     poll_wait.failed(error)
-    # Raises instead of sleeping once a deadline has passed, so a wait never retries
-    # beyond its limits; a retry that is merely due at a deadline is still made.
-    poll_wait.pause(delay, not_before=error.retry_after or 0.0)
+    # The wait already tracks the server's pause. Only add local backoff when
+    # the server supplied no delay.
+    poll_wait.pause(delay if error.retry_after is None else 0.0)
 
 
 class Simulator:
@@ -1120,14 +1157,12 @@ class Simulator:
             )
         wait = _PollWait(solution.run_id, timeout, self.poll_outage_tolerance)
         delay = self.poll_interval
-        # Minimum pause the server asked for after a failed poll (Retry-After), if any.
-        not_before = 0.0
         previous = solution._run["status"]
         outage_logged = False
         while solution._run["status"] not in TERMINAL_STATUSES:
             # Raises once a deadline has passed. A sleep that only reaches a deadline
             # is still followed by its poll, so a wait always ends on a look at the run.
-            wait.pause(delay, not_before=not_before)
+            wait.pause(delay)
             try:
                 current = self._refresh(solution, poll_wait=wait)
             except DandeliionAPIException as exc:
@@ -1143,7 +1178,7 @@ class Simulator:
                 # has only a few seconds of retries. Ride the outage out for up to the
                 # tolerance instead of abandoning the run.
                 wait.failed(exc)
-                remaining = wait.remaining()
+                remaining = wait.remaining(time.monotonic())
                 # Zero keeps the 2.0 behaviour: the first failed poll ends the wait.
                 if not self.poll_outage_tolerance:
                     raise
@@ -1157,12 +1192,10 @@ class Simulator:
                     )
                     outage_logged = True
                 # Back off fully while the API is unreachable, or for longer if it asked.
-                not_before = exc.retry_after or 0.0
-                delay = max(self.max_poll_interval, not_before)
+                delay = self.max_poll_interval
                 continue
             wait.recovered()
             outage_logged = False
-            not_before = 0.0
             delay = self.poll_interval if current != previous else min(delay * 1.5, self.max_poll_interval)
             previous = current
 

@@ -81,11 +81,12 @@ between polls. A successful poll resets the outage timer. An overall
 after the first poll exhausts its usual request attempts. See
 [Finding and reattaching to runs](#finding-and-reattaching-to-runs).
 
-Neither limit ends a wait without a last look at the run. The status poll that
-is due when a limit is reached still runs once, unless the API asked for a
-longer pause with `Retry-After`. The read timeout of a poll is cut to the time
-the wait has left, but not below the connect timeout, so a wait normally ends
-within a few seconds of its limit even when the API does not answer.
+The client makes one final status request when a positive limit is reached.
+If the API sends a numeric `Retry-After`, the client caps the delay at 60
+seconds. A delay ending exactly at the limit allows the final request.
+A delay extending past the limit skips it. The final request can take a few
+extra seconds because the client allows up to the configured connect timeout
+for the connection and again for the read.
 
 Every submission receives an idempotency key. The client generates one by
 default and reuses it for bounded transport retries, or the caller can provide
@@ -219,20 +220,22 @@ If PyBaMM is installed, `pybamm.experiment.Experiment` will be used, which inclu
 
 ## Drive cycles
 
-The client allows the user to define the input current (or power) as time series.
+Use a two-column CSV with time in seconds followed by current in amperes or
+power in watts. For both current and power, DandeLiion uses negative values
+for discharge and positive values for charge.
 
-Consider we have a CSV file with the drive cycle, where the first column is the time (in seconds), and the second column is the current (in Amps) or power (in Watts). This file can be read to a `numpy` array using `pandas` package:
+The examples assume discharge is positive in the CSV, so the loader reverses
+the sign once. If discharge is already negative, omit the `*= -1` line.
 
 ```python
-import pandas as pd
+import numpy as np
 
-drive_cycle_data = pd.read_csv("US06.csv", comment="#", header=None).to_numpy()
 
-# Negative current for discharge
-drive_cycle = np.column_stack([drive_cycle_data[:, 0], -drive_cycle_data[:, 1]])
+def load_drive_cycle(path):
+    cycle = np.loadtxt(path, delimiter=",")
+    cycle[:, 1] *= -1
+    return cycle
 ```
-
-There are at least two ways of passing the time series to DandeLiion.
 
 ### Method 1
 
@@ -258,23 +261,24 @@ Note that the `period` does not need to be defined, as the solver will automatic
 "Time series (1 s period)"
 ```
 
-Finally, pass the time series to the client by using `extra_params` dictionary:
+For current, run this example from the repository root to use the bundled
+US06 profile. Its second column is in amperes.
 
 ```python
-# Current vs time
+drive_cycle = load_drive_cycle("examples/drive_cycles/US06.csv")
 extra_params["Time series input"] = {
     "Time [s]": drive_cycle[:, 0].tolist(),
     "Current [A]": drive_cycle[:, 1].tolist(),
 }
 ```
 
-or
+For power, supply your own `power.csv` with watts in the second column.
 
 ```python
-# Power vs time
+drive_cycle = load_drive_cycle("power.csv")
 extra_params["Time series input"] = {
     "Time [s]": drive_cycle[:, 0].tolist(),
-    "Power [W]": (-drive_cycle[:, 1]).tolist(),
+    "Power [W]": drive_cycle[:, 1].tolist(),
 }
 ```
 
@@ -282,9 +286,10 @@ extra_params["Time series input"] = {
 
 *Use this method if PyBaMM is installed and you want to use PyBaMM’s experiment class (which performs basic validation of the experiment instructions).*
 
-Define time series in the PyBaMM experiment:
+Use the same sign convention in PyBaMM steps passed to DandeLiion.
 
 ```python
+drive_cycle = load_drive_cycle("examples/drive_cycles/US06.csv")
 experiment = pybamm.Experiment(
     [
         ("Discharge at 1C until 3.8 V",),
@@ -549,11 +554,12 @@ restore files.
 
 A bundle keeps the result's completion status, so a restored partial result is
 still reported as partial. Saving a solution restored from a complete bundle
-copies that bundle locally. The client checks the run ID, metadata and result
-structure before replacing the destination. If the bundle file has since been
-deleted, replaced or damaged, a solution restored with `api_url` and `api_key`
-downloads the result again, and one restored without them raises
-`DandeliionAPIException`.
+copies that bundle locally. The client checks the run ID and metadata, then
+verifies that each result field is a rectangular array of finite numbers.
+If the file is missing or fails validation, a solution restored with `api_url`
+and `api_key` downloads the result again. An offline solution raises
+`DandeliionAPIException`. Both copies and downloads must pass validation
+before they replace the destination.
 
 Because fields are read from the bundle on demand, keep the file in place
 while its restored solution is in use. If the file is replaced by another
